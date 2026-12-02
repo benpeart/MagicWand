@@ -1,65 +1,92 @@
 #
-# Settings for the ESP32-S3-DevKitC-1-N32R16V Development Board
-# https://www.amazon.com/dp/B0FDG3WJDX
+# Settings for Unexpected Maker OMGS3 (ESP32-S3-PICO-1-N8R2) + Adafruit BNO085 9-DOF IMU
 #
-# and the Adafruit 9-DOF Orientation IMU Fusion Breakout - BNO085
-# https://www.adafruit.com/product/4754
-#
+CONFIG_IDF_TARGET="esp32s3"
 
 #
 # CPU & Performance
 #
-# needed so we can run at 200Hz sampling rate
+# 1000 Hz tick rate keeps 100 Hz (10 ms) timing jitter-free
 CONFIG_FREERTOS_HZ=1000
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 
 #
-# ESP32-S3-DevKitC-1-N32R16V Development Board
+# OMGS3 Flash & PSRAM (8 MB QSPI Flash, 2 MB QSPI PSRAM)
 #
-CONFIG_ESPTOOLPY_OCT_FLASH=y
+CONFIG_ESPTOOLPY_OCT_FLASH=n
+CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
-CONFIG_ESPTOOLPY_FLASHSIZE_32MB=y
+CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
+CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
 
-#
-# PSRAM (Integrated PSRAM on S3 uses octal (OPI) mode)
-#
-# Enable PSRAM
-# Use octal PSRAM mode (embedded)
-# PSRAM speed (80 MHz is safe; 120 MHz does not work)
-# Let IDF auto-detect the PSRAM type
-# Use PSRAM as heap
 CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_OCT=y
+CONFIG_SPIRAM_MODE_QUAD=y
 CONFIG_SPIRAM_SPEED_80M=y
 CONFIG_SPIRAM_TYPE_AUTO=y
 CONFIG_SPIRAM_USE_MALLOC=y
 
 #
-# GPIO Configuration for ESP32-S3-DevKitC-1-N32R16V Development Board
+# BNO085 SPI + Wake + Interrupt GPIO Configuration for OMGS3
+# Uses OMGS3 native silkscreen SPI pins (IO4=CLK, IO5=MI, IO6=MO) and avoids
+# onboard MAX17048 fuel gauge I2C pins (IO8=SDA, IO9=SCL, IO21=INT), strapping
+# pins (IO0, IO3), and onboard RGB LED pins (IO34=RGB_PWR, IO35=RGB_DATA).
+# All chosen pins are RTC GPIOs for deep-sleep hold and EXT0 wake:
+#   DI (MOSI) = IO6 (MO / RTC_GPIO6)
+#   SDA (MISO)= IO5 (MI / RTC_GPIO5)
+#   SCL (SCLK)= IO4 (CLK / RTC_GPIO4)
+#   CS        = IO10 (RTC_GPIO10)
+#   PS0/WAKE  = IO12 (RTC_GPIO12, active-LOW wake; wire BNO085 PS0 to IO12, keep PS1 at 3V3)
+#   RST       = IO13 (RTC_GPIO13)
+#   HINTN     = IO14 (RTC_GPIO14, active-LOW EXT0 deep-sleep wake)
 #
-CONFIG_ESP32_BNO08X_GPIO_HINT=17
-CONFIG_ESP32_BNO08X_GPIO_RST=16
-CONFIG_ESP32_BNO08X_GPIO_CS=5
-CONFIG_ESP32_BNO08X_GPIO_SCL=18
-CONFIG_ESP32_BNO08X_GPIO_SDA=15
-CONFIG_ESP32_BNO08X_GPIO_DI=21
+CONFIG_ESP32_BNO08X_GPIO_DI=6
+CONFIG_ESP32_BNO08X_GPIO_SDA=5
+CONFIG_ESP32_BNO08X_GPIO_SCL=4
+CONFIG_ESP32_BNO08X_GPIO_CS=10
+CONFIG_ESP32_BNO08X_GPIO_WAKE=12
+CONFIG_ESP32_BNO08X_GPIO_RST=13
+CONFIG_ESP32_BNO08X_GPIO_HINT=14
+CONFIG_ESP32_BNO08X_SCL_SPEED_HZ=3000000
+
+# Pin BNO08x driver tasks to Core 1 (isolates IMU SPI from Core 0 Wi-Fi/MQTT/HTTP)
+# and increase data_proc_task stack for safe headroom during report decoding
+CONFIG_ESP32_BNO08X_DATA_PROC_TASK_SZ=3072
+CONFIG_ESP32_BNO08X_CB_TASK_AFFINITY=1
+CONFIG_ESP32_BNO08X_DATA_PROC_TASK_AFFINITY=1
+CONFIG_ESP32_BNO08X_SH2_HAL_SERVICE_TASK_AFFINITY=1
 
 #
-# Power Management
+# Power Management (DFS + Auto Light-Sleep + Wi-Fi Modem Sleep)
+# Note: CONFIG_PM_SLP_DISABLE_GPIO stays enabled (selected by
+# ESP_SLEEP_GPIO_RESET_WORKAROUND) to save ~200-300 uA on unused pins; active
+# BNO085, I2C, and LED pins are exempted via gpio_sleep_sel_dis() in main.cpp.
 #
 CONFIG_PM_ENABLE=y
 CONFIG_PM_DFS_INIT_AUTO=y
 CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3
+CONFIG_ESP_WIFI_SLP_IRAM_OPT=y
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+
+# Keep native USB-Serial/JTAG alive for flashing/monitoring while plugged into a PC
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+
+# Networking
+CONFIG_LWIP_LOCAL_HOSTNAME="magic-wand"
 
 #
-# Watchdogs
+# HTTP Server (Provisioning Portal + prevents HTTP 431 from modern captive portal probes)
+#
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=512
+
+#
+# Watchdogs & Stack Safety
 #
 CONFIG_ESP_INT_WDT=y
 CONFIG_ESP_TASK_WDT_INIT=y
 CONFIG_ESP_TASK_WDT_TIMEOUT_S=8
-
-# FreeRTOS stack overflow detection
 CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
 
 #
@@ -69,5 +96,6 @@ CONFIG_ESP_CONSOLE_UART=y
 CONFIG_ESP_CONSOLE_UART_DEFAULT=n
 CONFIG_ESP_CONSOLE_UART_CUSTOM=y
 CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
+CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LOG_COLORS=y

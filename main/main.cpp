@@ -1,32 +1,123 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_log.h"
+#include "esp_pm.h"
+#include "driver/gpio.h"
+#include "sdkconfig.h"
+
 #include "queues.h"
 #include "data_types.h"
+#include "battery_fg.h"
+#include "led_status.h"
+#include "wifi_mgr.h"
 #include "gesture_task.h"
 #include "inference_task.h"
 #include "ha_task.h"
-#include "serial_capture_task.h"
 #include "wifi_capture_task.h"
+
+// =========================================================================
+// Firmware Build Mode
+//   1 = Training-data capture mode (streams 64-pt 2D spells to Python over TCP)
+//   0 = Live inference + Home Assistant MQTT mode
+// =========================================================================
+#define WAND_CAPTURE_MODE 1
 
 static const char *TAG = "main";
 
+// Exempts active peripheral GPIOs from CONFIG_PM_SLP_DISABLE_GPIO automatic
+// light-sleep isolation (which stays enabled via ESP_SLEEP_GPIO_RESET_WORKAROUND
+// to save ~200-300 uA on unused pins). Call AFTER all peripheral drivers finish
+// initializing their GPIOs and BEFORE enabling Auto Light-Sleep.
+static void protect_active_pins_from_light_sleep(void)
+{
+    const gpio_num_t active_pins[] = {
+        // BNO085 SPI + Control (keep live across 100 Hz auto light-sleep)
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SCL),  // IO4
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SDA),  // IO5
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_DI),   // IO6
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_CS),   // IO10
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_WAKE), // IO12
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_RST),  // IO13
+        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_HINT), // IO14
+
+        // OMGS3 MAX17048 fuel gauge I2C bus
+        GPIO_NUM_8, // I2C SDA
+        GPIO_NUM_9, // I2C SCL
+    };
+
+    for (gpio_num_t pin : active_pins)
+    {
+        ESP_ERROR_CHECK(gpio_sleep_sel_dis(pin));
+    }
+
+    // Protect OMGS3 onboard RGB pins (IO34/IO35) and any wired external tip LED pins
+    led_status_protect_from_light_sleep();
+}
+
+static void configure_power_management(void)
+{
+#if CONFIG_PM_ENABLE
+    const bool usb_connected = battery_fg_is_vbus_present();
+    esp_pm_config_t pm_cfg = {
+        .max_freq_mhz = 160, // Plenty for 100 Hz BNO085 + <5 ms INT8 TFLite inference
+        .min_freq_mhz = 40,
+#if CONFIG_FREERTOS_USE_TICKLESS_IDLE
+        .light_sleep_enable = !usb_connected,
+#else
+        .light_sleep_enable = false,
+#endif
+    };
+    esp_err_t err = esp_pm_configure(&pm_cfg);
+    if (err == ESP_OK)
+    {
+        ESP_LOGI(TAG, "ESP-IDF Power Management enabled (DFS 40-160 MHz, light_sleep=%d, vbus=%d)",
+                 pm_cfg.light_sleep_enable, (int)usb_connected);
+    }
+    else
+    {
+        ESP_LOGW(TAG, "esp_pm_configure() failed: %s", esp_err_to_name(err));
+    }
+#else
+    ESP_LOGI(TAG, "CONFIG_PM_ENABLE not set; running at default CPU frequency");
+#endif
+}
+
 extern "C" void app_main(void)
 {
-    ESP_LOGI(TAG, "Entering app_main");
+    ESP_LOGI(TAG, "Entering app_main (mode=%s)",
+             WAND_CAPTURE_MODE ? "TRAINING_CAPTURE" : "LIVE_INFERENCE_HA");
 
+    // 0. Release global digital GPIO deep-sleep hold first (unlocks non-RTC pins
+    //    such as OMGS3 IO34/IO35 and any future digital tip LEDs after deep sleep).
+    gpio_deep_sleep_hold_dis();
+
+    // 1. Initialize hardware peripherals while Auto Light-Sleep is still disabled
+    //    so reset delays and SPI/I2C handshakes on battery cannot glitch.
+    led_status_init();
+    battery_fg_init();
     queues_init();
 
+    // Start IMU/gesture pipeline first (Core 1) so pickup settle overlaps
+    // with Wi-Fi reconnect on Core 0.
+    gesture_task_set_allow_deep_sleep(WAND_CAPTURE_MODE == 0);
     gesture_task_start();
-#if 1
+
+    // 2. Exempt all active peripheral pins from light-sleep isolation, THEN
+    //    enable DFS + Auto Light-Sleep.
+    protect_active_pins_from_light_sleep();
+    configure_power_management();
+
+    // 3. Initialize unified NVS + Wi-Fi stack once for both firmware modes.
+    ESP_ERROR_CHECK(wifi_mgr_init(false));
+
+    // 4. Start mode-specific downstream tasks.
+#if WAND_CAPTURE_MODE
     wifi_capture_task_start();
-//    serial_capture_task_start();
 #else
     inference_task_start();
     ha_task_start();
 #endif
 
-    // Kill the default main task; everything now runs in our tasks
     ESP_LOGI(TAG, "Exiting app_main");
     vTaskDelete(NULL);
 }

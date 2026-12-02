@@ -5,42 +5,46 @@
 #include "queues.h"
 #include "data_types.h"
 #include "esp_log.h"
+#include <stdio.h>
+#include <inttypes.h>
 
 /*
-    To run the data capture task, call capture_task_start() from main(),
-    then build and flash the project as usual.
+    To run the serial data capture task, call serial_capture_task_start() from main(),
+    then build and flash the project as usual:
 
-    idf.py monitor | tee gesture_raw.csv
+    idf.py monitor | tee gesture_64x4.csv
 */
 
 // -----------------------------
 // Task Configuration
 // -----------------------------
 static const char *TAG = "serial_capture_task";
-#define CAPTURE_TASK_CORE 1
+#define CAPTURE_TASK_CORE     0
 #define CAPTURE_TASK_PRIORITY 4
-#define CAPTURE_TASK_STACK (4 * 1024)
+#define CAPTURE_TASK_STACK    (4 * 1024)
 
 static void serial_capture_task(void *arg)
 {
-    GestureSample g;
+    GestureWindow *win = NULL;
 
-    ESP_LOGI(TAG, "Entering serial_capture_task");
+    ESP_LOGI(TAG, "Entering serial_capture_task (64x4 normalized 2D trajectory format)");
 
     for (;;)
     {
-        if (xQueueReceive(g_fusion_queue, &g, portMAX_DELAY) == pdTRUE)
+        if (xQueueReceive(g_fusion_queue, &win, portMAX_DELAY) == pdTRUE && win != NULL)
         {
-            if (g.timestamp_ms == 0)
+            printf("# duration_ms=%" PRIu32 ",total_arc_rad=%.4f,rms_scale_rad=%.4f\n",
+                   win->duration_ms, win->total_arc_rad, win->rms_scale_rad);
+            printf("idx,x_norm,z_norm,dx,dz\n");
+
+            for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
             {
-                ESP_LOGI(TAG, "New gesture capture started");
-                printf("timestamp_ms,ax,ay,az,gx,gy,gz,qw,qx,qy,qz\n"); // CSV header
+                const GestureSample &g = win->samples[i];
+                printf("%d,%.5f,%.5f,%.5f,%.5f\n", i, g.x_norm, g.z_norm, g.dx, g.dz);
             }
-            printf("%" PRIu32 ",%f,%f,%f,%f,%f,%f,%f,%f,%f,%f\n",
-                   g.timestamp_ms,          // timestamp is relative to gesture start (first sample has timestamp 0)
-                   g.ax, g.ay, g.az,        // ax, ay, az are linear acceleration (sensor frame, gravity removed by BNO08x), m/s^2
-                   g.gx, g.gy, g.gz,        // gx, gy, gz are gyroscope (sensor frame, calibrated by BNO08x), rad/s
-                   g.qw, g.qx, g.qy, g.qz); // qw, qx, qy, qz are the fused game rotation vector quaternion components (game rotation vector / fused orientation)
+
+            gesture_window_release(win);
+            win = NULL;
         }
     }
 }

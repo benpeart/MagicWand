@@ -2,324 +2,344 @@
 """
 wifi_capture_gestures.py
 
-Listens on a TCP socket for gesture streams from the WiFi capture task:
-one header line followed by sample lines. Saves confirmed captures to 
-data/raw/subjectXX/gesture_<label>/recNNNN.csv
+Receives 64-point, 4-channel arc-length normalized 2D spells over TCP from
+main/wifi_capture_task.cpp, plots the cast spell in real time on a 2D caster
+plane (with green->red progression and tangent arrows) so you can visually
+verify normalization quality, and optionally saves confirmed captures to:
+    data/raw/subjectXX/gesture_<label>/recNNNN.csv
+
+Usage:
+  Training capture mode:
+    python data/wifi_capture_gestures.py --host 0.0.0.0 --port 5000
+
+  Live 2D visual verification only (no prompts, instant re-plot on every cast):
+    python data/wifi_capture_gestures.py --verify-only
 """
 
 import argparse
-import csv
-import os
+import math
 import re
 import socket
 import sys
-import threading
-import time
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import matplotlib.pyplot as plt
+from matplotlib.collections import LineCollection
 import numpy as np
 
 BASE_DIR = Path("data/raw")
-SOCKET_TIMEOUT = 5.0  # Timeout for reading individual lines
-SAMPLES_PER_GESTURE = 801  # Must match INFERENCE_WINDOW_SAMPLES from data_types.h
+SOCKET_TIMEOUT = 5.0
+SAMPLES_PER_GESTURE = 64  # Must match INFERENCE_WINDOW_SAMPLES in main/data_types.h
 
-# Enable interactive plotting mode
+RECOMMENDED_LABELS = [
+    "negative",
+    "lumos",
+    "nox",
+    "avada_kedavra",
+    "arresto_momentum",
+    "aparecium",
+    "expecto_patronum",
+    "wingardium_leviosa",
+    "expelliarmus",
+    "riddikulus",
+    "morsmorde",
+]
+
 plt.ion()
-
-# Global figure for gesture plotting
-gesture_figure = None
+_gesture_fig = None
 
 
 def normalize_subject(subject_input: str) -> str:
-    """Format subject name consistently."""
-    # If user provided a number, format as two digits subjectXX
     m = re.search(r"\d+", subject_input)
     if m:
-        num = int(m.group())
-        return f"subject{num:02d}"
-    # otherwise sanitize and use as-is
+        return f"subject{int(m.group()):02d}"
     s = re.sub(r"[^\w\-]", "_", subject_input.strip())
-    return f"subject_{s}"
+    return f"subject_{s}" if s else "subject01"
 
 
 def next_record_number(folder: Path) -> int:
-    """Find the next available record number."""
     folder.mkdir(parents=True, exist_ok=True)
-    existing = [p.name for p in folder.glob("rec*.csv")]
     maxn = 0
-    for name in existing:
-        m = re.match(r"rec(\d{4})\.csv$", name)
+    for p in folder.glob("rec*.csv"):
+        m = re.match(r"rec(\d{4})\.csv$", p.name)
         if m:
-            n = int(m.group(1))
-            if n > maxn:
-                maxn = n
+            maxn = max(maxn, int(m.group(1)))
     return maxn + 1
 
 
-def save_capture(folder: Path, recnum: int, header: str, samples: List[str]) -> Path:
-    """Save gesture data to CSV file."""
+def save_capture(
+    folder: Path,
+    recnum: int,
+    meta_line: Optional[str],
+    header: str,
+    samples: List[str],
+) -> Path:
+    folder.mkdir(parents=True, exist_ok=True)
     filename = folder / f"rec{recnum:04d}.csv"
-    with filename.open("w", newline="") as f:
+    with filename.open("w", newline="", encoding="utf-8") as f:
+        if meta_line:
+            f.write(meta_line + "\n")
         f.write(header + "\n")
-        for s in samples:
-            f.write(s + "\n")
+        for row in samples:
+            f.write(row + "\n")
     return filename
 
 
-def prompt_yes_no(prompt: str) -> bool:
-    """Ask user for yes/no confirmation."""
-    while True:
-        ans = input(prompt + " ").strip().lower()
-        if ans in ("y", "yes"):
-            return True
-        if ans in ("n", "no"):
-            return False
-        print("Please answer 'yes' or 'no'.")
+def parse_metadata(meta_line: Optional[str]) -> Dict[str, float]:
+    meta: Dict[str, float] = {}
+    if not meta_line:
+        return meta
+    clean = meta_line.lstrip("#").strip()
+    for part in clean.split(","):
+        if "=" in part:
+            k, v = part.split("=", 1)
+            try:
+                meta[k.strip()] = float(v.strip())
+            except ValueError:
+                pass
+    return meta
 
 
-def read_line_from_socket(sock: socket.socket) -> Optional[str]:
-    """
-    Read a single line from socket, handling timeout.
-    Returns None on timeout or socket error.
-    """
-    try:
-        data = b""
-        while b"\n" not in data:
-            chunk = sock.recv(1)
-            if not chunk:
-                return None  # Connection closed
-            data += chunk
-        return data.decode(errors="replace").strip()
-    except socket.timeout:
-        return None
-    except Exception as e:
-        print(f"Socket error: {e}")
-        return None
-
-
-def receive_gesture(sock: socket.socket) -> Tuple[Optional[str], List[str]]:
-    """
-    Receive a complete gesture from socket.
-    Returns (header, samples) or (None, []) on error.
-    Expects exactly SAMPLES_PER_GESTURE samples after the header.
-    No timeout between samples - connection/line timeout only.
-    """
-    import time as time_module
-    
-    print("\nWaiting for header line...")
-    
-    # Read header
-    header = None
-    header_time = time_module.time()
-    while header is None:
-        line = read_line_from_socket(sock)
-        if line is None:
-            print("ERROR: Socket timeout waiting for header.")
-            return None, []
-        if line:  # Non-empty line
-            header = line
-            break
-    
-    print("Header received:")
-    print("  ", header)
-    print(f"Reading {SAMPLES_PER_GESTURE} sample lines...")
-    
-    samples = []
-    sample_start_time = time_module.time()
-    first_sample_time = None
-    last_sample_time = sample_start_time
-    
-    while len(samples) < SAMPLES_PER_GESTURE:
-        line = read_line_from_socket(sock)
-        
-        if line is None:
-            # Connection timeout or closed
-            now = time_module.time()
-            if len(samples) == 0:
-                elapsed_since_header = now - header_time
-                print(f"\nDEBUG: Socket closed immediately after header")
-                print(f"       Time since header: {elapsed_since_header:.2f}s")
-                print(f"       Samples received: {len(samples)}/{SAMPLES_PER_GESTURE}")
-                print(f"       This suggests ESP32 closed connection before sending samples")
-            else:
-                elapsed = now - sample_start_time
-                elapsed_since_last = now - last_sample_time
-                avg_sample_rate = len(samples) / elapsed if elapsed > 0 else 0
-                print(f"\nDEBUG: Socket closed mid-gesture")
-                print(f"       Samples received: {len(samples)}/{SAMPLES_PER_GESTURE} ({100*len(samples)/SAMPLES_PER_GESTURE:.1f}%)")
-                print(f"       Time since first sample: {elapsed:.2f}s")
-                print(f"       Time since last sample: {elapsed_since_last:.2f}s")
-                print(f"       Average sample rate: {avg_sample_rate:.1f} samples/sec")
-                print(f"       Estimated completion time: {SAMPLES_PER_GESTURE/avg_sample_rate:.2f}s")
-                print(f"       This suggests network issue or ESP32 crash mid-gesture")
-            break
-        
-        # We got a line - add it
-        now = time_module.time()
-        if first_sample_time is None:
-            first_sample_time = now
-            time_to_first = now - header_time
-            print(f"  First sample received after {time_to_first:.2f}s")
-        
-        samples.append(line)
-        last_sample_time = now
-        
-        if len(samples) % 100 == 0:
-            print(f"  {len(samples)}/{SAMPLES_PER_GESTURE} samples captured")
-    
-    # Check if we got the expected number of samples
-    if len(samples) == SAMPLES_PER_GESTURE:
-        print(f"\n✓ VALID gesture: {SAMPLES_PER_GESTURE} samples received")
-        return header, samples
-    else:
-        print(f"\n✗ INVALID gesture: received {len(samples)}/{SAMPLES_PER_GESTURE} samples")
-        print(f"   Discarding incomplete gesture without saving")
-        return None, []
-
-
-def plot_gesture(header: str, samples: List[str]) -> None:
-    """
-    Plot gesture data as a line graph with labeled axes and color coding.
-    Each column from the header is plotted as a separate line.
-    Reuses the same figure window across all gestures.
-    """
-    global gesture_figure
-    
-    try:
-        # Parse header to get column names
-        columns = [col.strip() for col in header.split(',')]
-        
-        # Parse sample data
-        data = []
-        for sample in samples:
-            values = [float(val.strip()) for val in sample.split(',')]
-            data.append(values)
-        
-        # Convert to numpy array for easier manipulation
-        data_array = np.array(data)
-        
-        # Create figure if it doesn't exist
-        if gesture_figure is None:
-            gesture_figure = plt.figure(figsize=(12, 6))
-        
-        # Clear the existing figure
-        gesture_figure.clear()
-        ax = gesture_figure.add_subplot(111)
-        
-        # Define a color palette for different columns
-        colors = plt.cm.tab10(np.linspace(0, 1, len(columns)))
-        
-        # Plot each column as a line (skip timestamp_ms)
-        for i, col_name in enumerate(columns):
-            if col_name.lower() != 'timestamp_ms':
-                ax.plot(data_array[:, i], label=col_name, color=colors[i], linewidth=1.5, alpha=0.8)
-        
-        # Add labels and formatting
-        ax.set_xlabel('Sample Index', fontsize=12, fontweight='bold')
-        ax.set_ylabel('Value', fontsize=12, fontweight='bold')
-        ax.set_title(f'Gesture Capture - {SAMPLES_PER_GESTURE} Samples', fontsize=14, fontweight='bold')
-        ax.legend(loc='upper right', fontsize=10)
-        ax.grid(True, alpha=0.3)
-        
-        gesture_figure.tight_layout()
-        
-        # Update display without stealing focus
-        gesture_figure.canvas.flush_events()
-        
-    except Exception as e:
-        print(f"Error plotting gesture: {e}")
-
-
-def main():
-    parser = argparse.ArgumentParser(
-        description="Receive gesture data from WiFi capture task"
-    )
-    parser.add_argument("--host", default="0.0.0.0", help="Listen host (default 0.0.0.0)")
-    parser.add_argument("--port", type=int, default=5000, help="Listen port (default 5000)")
-    args = parser.parse_args()
-
-    host = args.host
-    port = args.port
-
-    # Get subject and gesture label from user
-    subject_input = input("Enter subject name or number: ").strip()
-    subject_dirname = normalize_subject(subject_input)
-    gesture_label = input("Enter gesture label (no spaces): ").strip()
-    gesture_label = re.sub(r"[^\w\-]", "_", gesture_label)
-
-    # Prepare base folder
-    subject_folder = BASE_DIR / subject_dirname
-    gesture_folder = subject_folder / f"gesture_{gesture_label}"
-    gesture_folder.mkdir(parents=True, exist_ok=True)
-
-    print(f"\nCaptures will be saved under: {gesture_folder}")
-    print(f"Listening on {host}:{port}")
-    print("Press Ctrl-C to exit.\n")
-
-    # Create and bind socket
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        sock.bind((host, port))
-        sock.listen(1)
-        print(f"Server listening on {host}:{port}")
-    except Exception as e:
-        print(f"Failed to create socket: {e}")
-        sys.exit(1)
-
+def receive_gesture(sock: socket.socket) -> Tuple[Optional[str], Optional[str], List[str]]:
+    """Read entire buffered TCP transfer cleanly until EOF."""
+    chunks: List[bytes] = []
     try:
         while True:
-            print("\nWaiting for ESP32 connection...")
-            try:
-                client_sock, client_addr = sock.accept()
-                print(f"Connected from {client_addr}")
-                client_sock.settimeout(SOCKET_TIMEOUT)
+            buf = sock.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+    except socket.timeout:
+        print("WARN: Socket timed out while reading gesture payload.")
+    except Exception as exc:
+        print(f"ERROR: Socket read failed: {exc}")
+        return None, None, []
 
-                # Receive gesture
-                header, samples = receive_gesture(client_sock)
-                client_sock.close()
+    raw_text = b"".join(chunks).decode("utf-8", errors="replace")
+    lines = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    if not lines:
+        return None, None, []
 
-                if header is None or len(samples) != SAMPLES_PER_GESTURE:
-                    # Invalid gesture - skip without prompting
-                    print("Skipping incomplete gesture.")
-                    print("Ready for next connection.\n")
-                    continue
+    meta_line = None
+    idx = 0
+    if lines[0].startswith("#"):
+        meta_line = lines[0]
+        idx = 1
 
-                print(f"Capture complete. Total samples: {len(samples)}")
-                print("Preview:")
-                print("Header:", header)
-                preview_n = min(5, len(samples))
-                for i in range(preview_n):
-                    print(f"  [{i+1}] {samples[i]}")
-                if len(samples) > preview_n:
-                    print(f"  ... ({len(samples) - preview_n} more samples)")
+    if idx >= len(lines):
+        return meta_line, None, []
 
-                # Plot the gesture
-                print("\nGenerating graph...")
-                plot_gesture(header, samples)
+    header = lines[idx]
+    samples = lines[idx + 1 :]
+    if len(samples) != SAMPLES_PER_GESTURE:
+        print(
+            f"INVALID capture: expected {SAMPLES_PER_GESTURE} rows, got {len(samples)} "
+            f"(header='{header}')"
+        )
+        return meta_line, None, []
 
-                save = prompt_yes_no("Save this gesture? (yes/no):")
-                if save:
-                    recnum = next_record_number(gesture_folder)
-                    saved_path = save_capture(gesture_folder, recnum, header, samples)
-                    print(f"Saved capture to: {saved_path}")
-                else:
-                    print("Capture discarded.")
+    return meta_line, header, samples
 
-                print("Ready for next connection.\n")
 
-            except KeyboardInterrupt:
-                raise
-            except Exception as e:
-                print(f"Error: {e}")
-                print("Ready for next connection.\n")
+def plot_spell_2d(
+    header: str,
+    samples: List[str],
+    meta: Dict[str, float],
+    label: str,
+    count_saved: int,
+) -> None:
+    """
+    Plots the normalized 2D wand tip trajectory on a caster-facing plane:
+      - Left: 2D plane (x_norm vs z_norm) with green->red stroke progression,
+              start circle, end marker, and (dx, dz) directional quiver arrows.
+      - Right: 4-channel normalized waveforms over arc-length index 0..63.
+    """
+    global _gesture_fig
+
+    cols = [c.strip().lower() for c in header.split(",")]
+    arr = np.array([[float(v) for v in row.split(",")] for row in samples], dtype=np.float32)
+
+    try:
+        ix = cols.index("x_norm")
+        iz = cols.index("z_norm")
+        idx_c = cols.index("dx")
+        idz_c = cols.index("dz")
+    except ValueError:
+        print(f"ERROR: Unexpected CSV header '{header}' (expected idx,x_norm,z_norm,dx,dz)")
+        return
+
+    x = arr[:, ix]
+    z = arr[:, iz]
+    dx = arr[:, idx_c]
+    dz = arr[:, idz_c]
+    n = len(x)
+
+    if _gesture_fig is None or not plt.fignum_exists(_gesture_fig.number):
+        _gesture_fig = plt.figure("Magic Wand — Real-Time 2D Spell Visualizer", figsize=(11.5, 5.5))
+
+    _gesture_fig.clear()
+    ax2d = _gesture_fig.add_subplot(1, 2, 1)
+    ax1d = _gesture_fig.add_subplot(1, 2, 2)
+
+    # Color-graded 2D stroke from green (start) -> yellow -> red (end)
+    pts = np.column_stack([x, z]).reshape(-1, 1, 2)
+    segs = np.concatenate([pts[:-1], pts[1:]], axis=1)
+    lc = LineCollection(segs, cmap="RdYlGn_r", norm=plt.Normalize(0, n - 1), linewidths=3.5)
+    lc.set_array(np.arange(n - 1))
+    ax2d.add_collection(lc)
+
+    # Start & end markers
+    ax2d.scatter([x[0]], [z[0]], color="#16a34a", s=110, zorder=5, edgecolors="black", label="Start (i=0)")
+    ax2d.scatter([x[-1]], [z[-1]], color="#dc2626", s=110, marker="X", zorder=5, edgecolors="black", label=f"End (i={n-1})")
+
+    # Tangent direction arrows every 7 samples
+    step = max(1, n // 9)
+    ax2d.quiver(
+        x[::step],
+        z[::step],
+        dx[::step],
+        dz[::step],
+        angles="xy",
+        scale_units="xy",
+        scale=3.8,
+        color="#1e293b",
+        alpha=0.75,
+        width=0.006,
+        zorder=4,
+    )
+
+    lim = max(2.0, float(np.max(np.abs(np.concatenate([x, z])))) * 1.2)
+    ax2d.set_xlim(-lim, lim)
+    ax2d.set_ylim(-lim, lim)
+    ax2d.set_aspect("equal", adjustable="box")
+    ax2d.axhline(0, color="gray", linestyle="--", linewidth=0.7, alpha=0.5)
+    ax2d.axvline(0, color="gray", linestyle="--", linewidth=0.7, alpha=0.5)
+    ax2d.grid(True, alpha=0.3)
+    ax2d.set_xlabel("x_norm  (← Caster Left | Caster Right →)", fontweight="bold")
+    ax2d.set_ylabel("z_norm  (↓ Down | Up ↑)", fontweight="bold")
+
+    dur_ms = meta.get("duration_ms", 0.0)
+    arc_deg = math.degrees(meta.get("total_arc_rad", 0.0))
+    rms_deg = math.degrees(meta.get("rms_scale_rad", 0.0))
+    ax2d.set_title(
+        f"2D Normalized Spell [{label}] (saved: {count_saved})\n"
+        f"dur={dur_ms:.0f} ms | arc={arc_deg:.1f}° | rms={rms_deg:.1f}°",
+        fontweight="bold",
+    )
+    ax2d.legend(loc="upper right", fontsize=8.5)
+
+    # Right subplot: 4-channel ML input tensor preview
+    t = np.arange(n)
+    ax1d.plot(t, x, label="x_norm", linewidth=2.0)
+    ax1d.plot(t, z, label="z_norm", linewidth=2.0)
+    ax1d.plot(t, dx, label="dx (tangent)", linestyle="--", alpha=0.8)
+    ax1d.plot(t, dz, label="dz (tangent)", linestyle="--", alpha=0.8)
+    ax1d.set_title("ML Input Channels [64 x 4]", fontweight="bold")
+    ax1d.set_xlabel("Arc-Length Resampled Index")
+    ax1d.set_ylabel("Normalized Value")
+    ax1d.grid(True, alpha=0.3)
+    ax1d.legend(loc="upper right", fontsize=8.5)
+
+    _gesture_fig.tight_layout()
+    _gesture_fig.canvas.draw_idle()
+    plt.pause(0.05)
+
+
+def prompt_action() -> str:
+    while True:
+        ans = input("Action — [y] save | [n] discard | [l] change label | [q] quit: ").strip().lower()
+        if ans in ("", "y", "yes"):
+            return "y"
+        if ans in ("n", "no"):
+            return "n"
+        if ans in ("l", "label"):
+            return "l"
+        if ans in ("q", "quit"):
+            return "q"
+        print("Enter y, n, l, or q.")
+
+
+def choose_label() -> str:
+    print("\nRecommended spell labels:", ", ".join(RECOMMENDED_LABELS))
+    lbl = input("Enter gesture label: ").strip().lower()
+    lbl = re.sub(r"[^\w\-]", "_", lbl)
+    return lbl if lbl else "negative"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Real-time 2D Magic Wand spell visualizer & capture server")
+    parser.add_argument("--host", default="0.0.0.0", help="Bind address (default 0.0.0.0)")
+    parser.add_argument("--port", type=int, default=5000, help="TCP port (default 5000)")
+    parser.add_argument(
+        "--verify-only",
+        action="store_true",
+        help="Live 2D visual verification mode: plot every cast immediately without save prompts",
+    )
+    args = parser.parse_args()
+
+    subject_dirname = "verify"
+    gesture_label = "live_verify"
+    gesture_folder: Optional[Path] = None
+
+    if not args.verify_only:
+        subject_dirname = normalize_subject(input("Enter subject name or number (e.g. 01): ").strip())
+        gesture_label = choose_label()
+        gesture_folder = BASE_DIR / subject_dirname / f"gesture_{gesture_label}"
+        gesture_folder.mkdir(parents=True, exist_ok=True)
+        print(f"Saving captures to: {gesture_folder}")
+    else:
+        print("Running in --verify-only mode (real-time 2D plotting, no files written).")
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind((args.host, args.port))
+    srv.listen(4)
+    print(f"Listening on {args.host}:{args.port} — wave the wand! (Ctrl-C to stop)\n")
+
+    saved_in_session = 0
+    try:
+        while True:
+            client, addr = srv.accept()
+            client.settimeout(SOCKET_TIMEOUT)
+            meta_line, header, samples = receive_gesture(client)
+            client.close()
+
+            if header is None or len(samples) != SAMPLES_PER_GESTURE:
+                continue
+
+            meta = parse_metadata(meta_line)
+            existing_count = len(list(gesture_folder.glob("rec*.csv"))) if gesture_folder else saved_in_session
+            plot_spell_2d(header, samples, meta, gesture_label, existing_count)
+
+            if args.verify_only:
+                saved_in_session += 1
+                print(
+                    f"[#{saved_in_session}] Plotted spell from {addr[0]} "
+                    f"(dur={meta.get('duration_ms', 0):.0f} ms, "
+                    f"arc={math.degrees(meta.get('total_arc_rad', 0)):.1f}°)"
+                )
+                continue
+
+            action = prompt_action()
+            if action == "y" and gesture_folder is not None:
+                recnum = next_record_number(gesture_folder)
+                path = save_capture(gesture_folder, recnum, meta_line, header, samples)
+                saved_in_session += 1
+                print(f"Saved -> {path}")
+            elif action == "l":
+                gesture_label = choose_label()
+                gesture_folder = BASE_DIR / subject_dirname / f"gesture_{gesture_label}"
+                gesture_folder.mkdir(parents=True, exist_ok=True)
+                print(f"Switched active folder to: {gesture_folder}")
+            elif action == "q":
+                break
+            else:
+                print("Discarded.")
+    except KeyboardInterrupt:
+        print("\nExiting.")
     finally:
-        try:
-            sock.close()
-        except Exception:
-            pass
+        srv.close()
 
 
 if __name__ == "__main__":

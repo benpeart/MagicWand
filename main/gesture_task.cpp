@@ -1,81 +1,102 @@
-//
-// gesture_task.cpp
-//
-// Event-triggered gesture capture with rolling ring buffer, pre-trigger + post-padding,
-// fixed-length resampling to INFERENCE_WINDOW_SAMPLES, per-window normalization, and
-// relative-quaternion computation for orientation invariance.
-//
-// Assumptions:
-//  - g_fusion_queue is configured to accept GestureSample objects.
-//  - BNO08x driver instance provides calibrated linear accel, gyro, and fused quaternion.
-//  - FreeRTOS tick rate is 1000 Hz (configTICK_RATE_HZ == 1000).
-//
+#define LOG_LOCAL_LEVEL ESP_LOG_INFO
 
-#define LOG_LOCAL_LEVEL ESP_LOG_WARN
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_timer.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
 #include <esp_log.h>
+#include <driver/gpio.h>
+#include <driver/rtc_io.h>
 #include <math.h>
 #include <inttypes.h>
-#include <float.h>
-#include <assert.h>
+#include "sdkconfig.h"
 #include "BNO08x.hpp"
 #include "queues.h"
 #include "data_types.h"
+#include "gesture_normalize.h"
 #include "gesture_task.h"
-
-// Set to 1 to enable raw sensor data logging and validation checks for debugging purposes. Disable for best performance.
-// #define DEBUG_SENSOR_DATA 1
+#include "led_status.h"
+#include "wifi_mgr.h"
+#include "ha_task.h"
 
 // =========================================================================
-// Task Configuration
+// Task & Timing Configuration
 // =========================================================================
 static const char *TAG = "gesture_task";
-#define GESTURE_TASK_CORE 1
-#define GESTURE_TASK_PRIORITY 8 // BNO08x driver tasks are pri (5,6,7)
-#define GESTURE_TASK_STACK (12 * 1024)
+#define GESTURE_TASK_CORE       1
+#define GESTURE_TASK_PRIORITY   4 // Lower than BNO08x internal tasks (5, 6, 7)
+#define GESTURE_TASK_STACK      (10 * 1024)
 
-//_Static_assert(sizeof(GestureSample) * INFERENCE_WINDOW_SAMPLES <= GESTURE_TASK_STACK / 2, "normalize_gesture buffers may exceed safe stack usage");
-_Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz for accurate vTaskDelayUntil timing");
+_Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz for accurate timing");
+
+#define SAMPLE_PERIOD_US        (1000000 / IMU_RATE_HZ) // 10,000 us @ 100 Hz
+
+// Combined orientation-invariant motion energy thresholds
+#define MOVING_START_THRESH     1.0f
+#define MOVING_STOP_THRESH      0.45f
+#define SMOOTH_ALPHA            0.25f
+
+// Segmentation & software-only arming parameters
+#define SETTLE_STILL_MS         250   // Handheld pause after pickup before arming IDLE
+#define STILLNESS_END_MS        280   // Stillness duration that ends an active spell
+#define MIN_GESTURE_MS          200   // Allows crisp Lumos / Nox / Expelliarmus flicks
+#define MAX_GESTURE_MS          GESTURE_MS
+#define COOLDOWN_STILL_MS       200
+
+// Aiming-cone pitch gate (degrees relative to horizontal world plane)
+#define AIM_PITCH_MIN_DEG      (-45.0f)
+#define AIM_PITCH_MAX_DEG      (+65.0f)
+
+// Deep Sleep Wake & Hold Pins (read from esp32_BNO08x Kconfig / sdkconfig.defaults)
+#ifndef WAND_BNO_HINTN_GPIO
+#ifdef CONFIG_ESP32_BNO08X_GPIO_HINT
+#define WAND_BNO_HINTN_GPIO     static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_HINT)
+#else
+#define WAND_BNO_HINTN_GPIO     GPIO_NUM_NC
+#endif
+#endif
+
+#ifdef CONFIG_ESP32_BNO08X_GPIO_CS
+#define WAND_BNO_CS_GPIO        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_CS)
+#else
+#define WAND_BNO_CS_GPIO        GPIO_NUM_NC
+#endif
+
+#ifdef CONFIG_ESP32_BNO08X_GPIO_RST
+#define WAND_BNO_RST_GPIO       static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_RST)
+#else
+#define WAND_BNO_RST_GPIO       GPIO_NUM_NC
+#endif
+
+#ifdef CONFIG_ESP32_BNO08X_GPIO_WAKE
+#define WAND_BNO_WAKE_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_WAKE)
+#else
+#define WAND_BNO_WAKE_GPIO      GPIO_NUM_NC
+#endif
+
+#define DEEP_SLEEP_ON_TABLE_MS  45000 // Enter deep sleep after 45 s continuously ON_TABLE
 
 // =========================================================================
-// IMU Configuration and motion detection thresholds
+// BNO08x Instance & Static Buffers
 // =========================================================================
-#define SAMPLE_PERIOD_US (1000000 / IMU_RATE_HZ)
-
-#define MOVING_START_THRESH 2.0f // m/s^2
-#define MOVING_STOP_THRESH 1.0f  // m/s^2
-#define SMOOTH_ALPHA 0.15f
-#define STILLNESS_END_MS 300
-#define MIN_GESTURE_MS 750
-#define MAX_GESTURE_MS GESTURE_MS
-
-// -------------------------------------------------------------------------
-// BNO08x instance
-// -------------------------------------------------------------------------
 static BNO08x imu;
 
-// -------------------------------------------------------------------------
-// Ring buffer types and globals
-// -------------------------------------------------------------------------
-typedef struct
-{
-    int64_t timestamp_us; // absolute timestamp from esp_timer_get_time()
-    float ax, ay, az;
-    float gx, gy, gz;
-    float qw, qx, qy, qz;
-} RawSample;
+// Ring capacity holds max capture (300 + 21 + 16 = 337 @ 100 Hz) + headroom
+#define RING_CAPACITY           448
+static RawImuSample ring_buffer[RING_CAPACITY];
+static int ring_head = 0;
+static int ring_count = 0;
 
-#define RING_CAPACITY (INFERENCE_WINDOW_SAMPLES + 200)
-static RawSample ring_buffer[RING_CAPACITY];
-static int ring_head = 0;  // next write index
-static int ring_count = 0; // number of valid samples in buffer
+static RawImuSample capture_scratch[RING_CAPACITY];
 
-// -------------------------------------------------------------------------
-// Ring buffer helpers
-// -------------------------------------------------------------------------
-static inline void ring_push_sample(const RawSample *s)
+static volatile bool s_allow_deep_sleep = false;
+static volatile bool s_calibration_requested = false;
+
+// =========================================================================
+// Ring Buffer Helpers
+// =========================================================================
+static inline void ring_push_sample(const RawImuSample *s)
 {
     ring_buffer[ring_head] = *s;
     ring_head = (ring_head + 1) % RING_CAPACITY;
@@ -83,7 +104,7 @@ static inline void ring_push_sample(const RawSample *s)
         ring_count++;
 }
 
-static inline RawSample ring_get_sample_at(int idx)
+static inline RawImuSample ring_get_sample_at(int idx)
 {
     idx %= RING_CAPACITY;
     if (idx < 0)
@@ -91,136 +112,22 @@ static inline RawSample ring_get_sample_at(int idx)
     return ring_buffer[idx];
 }
 
-static inline int ring_index_of_last_sample()
+static int ring_copy_contiguous(int start_idx, int count, RawImuSample *dst)
 {
-    int idx = ring_head - 1;
-    if (idx < 0)
-        idx += RING_CAPACITY;
-    return idx;
-}
+    if (count <= 0 || count > RING_CAPACITY || count > ring_count)
+        return 0;
 
-// -------------------------------------------------------------------------
-// Quaternion helpers
-// -------------------------------------------------------------------------
-static inline float quat_dot(float a_w, float a_x, float a_y, float a_z,
-                             float b_w, float b_x, float b_y, float b_z)
-{
-    return a_w * b_w + a_x * b_x + a_y * b_y + a_z * b_z;
-}
-
-static inline void quat_normalize_inplace(float *w, float *x, float *y, float *z)
-{
-    float n = sqrtf((*w) * (*w) + (*x) * (*x) + (*y) * (*y) + (*z) * (*z));
-    if (n < 1e-9f)
-        n = 1.0f;
-    *w /= n;
-    *x /= n;
-    *y /= n;
-    *z /= n;
-}
-
-// NLERP (lerp then normalize). Assumes sign flip handled by caller if needed.
-static inline void quat_nlerp(float a_w, float a_x, float a_y, float a_z,
-                              float b_w, float b_x, float b_y, float b_z,
-                              float t,
-                              float *out_w, float *out_x, float *out_y, float *out_z)
-{
-    *out_w = lerp(a_w, b_w, t);
-    *out_x = lerp(a_x, b_x, t);
-    *out_y = lerp(a_y, b_y, t);
-    *out_z = lerp(a_z, b_z, t);
-    quat_normalize_inplace(out_w, out_x, out_y, out_z);
-}
-
-// SLERP with numeric guards; falls back to NLERP for very small angles or near-parallel quaternions.
-static inline void quat_slerp(float a_w, float a_x, float a_y, float a_z,
-                              float b_w, float b_x, float b_y, float b_z,
-                              float t,
-                              float *out_w, float *out_x, float *out_y, float *out_z)
-{
-    float dot = quat_dot(a_w, a_x, a_y, a_z, b_w, b_x, b_y, b_z);
-    if (dot > 1.0f)
-        dot = 1.0f;
-    if (dot < -1.0f)
-        dot = -1.0f;
-
-    const float DOT_THRESHOLD = 0.9995f;
-    if (fabsf(dot) > DOT_THRESHOLD)
-    {
-        quat_nlerp(a_w, a_x, a_y, a_z, b_w, b_x, b_y, b_z, t, out_w, out_x, out_y, out_z);
-        return;
-    }
-
-    float theta_0 = acosf(dot);
-    float theta = theta_0 * t;
-    float sin_theta = sinf(theta);
-    float sin_theta_0 = sinf(theta_0);
-
-    if (fabsf(sin_theta_0) < 1e-9f)
-    {
-        quat_nlerp(a_w, a_x, a_y, a_z, b_w, b_x, b_y, b_z, t, out_w, out_x, out_y, out_z);
-        return;
-    }
-
-    float s0 = cosf(theta) - dot * sin_theta / sin_theta_0;
-    float s1 = sin_theta / sin_theta_0;
-
-    *out_w = (s0 * a_w) + (s1 * b_w);
-    *out_x = (s0 * a_x) + (s1 * b_x);
-    *out_y = (s0 * a_y) + (s1 * b_y);
-    *out_z = (s0 * a_z) + (s1 * b_z);
-    quat_normalize_inplace(out_w, out_x, out_y, out_z);
-}
-
-// Rotate vector v by quaternion q (q must be unit-length). v_out = q * v * q^{-1}
-static inline void quat_rotate_vector(float q_w, float q_x, float q_y, float q_z,
-                                      float vx, float vy, float vz,
-                                      float *out_x, float *out_y, float *out_z)
-{
-    // Quaternion-vector multiplication: t = 2 * cross(q_vec, v)
-    float tx = 2.0f * (q_y * vz - q_z * vy);
-    float ty = 2.0f * (q_z * vx - q_x * vz);
-    float tz = 2.0f * (q_x * vy - q_y * vx);
-
-    // v' = v + q_w * t + cross(q_vec, t)
-    float vpx = vx + q_w * tx + (q_y * tz - q_z * ty);
-    float vpy = vy + q_w * ty + (q_z * tx - q_x * tz);
-    float vpz = vz + q_w * tz + (q_x * ty - q_y * tx);
-
-    *out_x = vpx;
-    *out_y = vpy;
-    *out_z = vpz;
+    for (int i = 0; i < count; i++)
+        dst[i] = ring_get_sample_at(start_idx + i);
+    return count;
 }
 
 // =========================================================================
-// BNO08x Error Detection and Recovery (Helper Functions)
+// BNO08x Report Setup & CEVA/Hillcrest Calibration Routine
 // =========================================================================
-
-/**
- * @brief Configures IMU sensor reports with appropriate data rates.
- *
- * Re-enables the required sensors:
- * - Game Rotation Vector, Linear Accelerometer, Calibrated Gyroscope at SAMPLE_PERIOD_US
- * - Stability Classifier at SAMPLE_PERIOD_US * 4
- */
-void set_reports()
+static void set_reports(void)
 {
-    /*
-        https://cdn.sparkfun.com/assets/2/b/9/0/6/DS-14686-BNO080.pdf
-
-        The maximum available data rates that can be configured per sensor are:
-
-        Composite Sensor            |     Maximum Data rates (Hz)
-        Gyro rotation Vector        |     1000
-        Rotation Vector             |     400
-        Gaming Rotation Vector      |     400
-        Geomagnetic Rotation Vector |     90
-        Gravity                     |     400
-        Linear Acceleration         |     400
-        Accelerometer               |     500
-        Gyroscope                   |     400
-        Magnetometer                |     100
-    */
+    // 100 Hz * 3 motion reports (~300 rps) + event-driven on-change stability classifier (5 Hz max)
     if (!imu.rpt.rv_game.enable(SAMPLE_PERIOD_US))
         ESP_LOGE(TAG, "Game Rotation Vector: FAILED");
 
@@ -230,389 +137,318 @@ void set_reports()
     if (!imu.rpt.cal_gyro.enable(SAMPLE_PERIOD_US))
         ESP_LOGE(TAG, "Calibrated Gyroscope: FAILED");
 
-    if (!imu.rpt.stability_classifier.enable(SAMPLE_PERIOD_US * 4))
+    sh2_SensorConfig_t stab_cfg = BNO08xPrivateTypes::default_sensor_cfg;
+    stab_cfg.changeSensitivityEnabled = true;
+    stab_cfg.changeSensitivity = 0U;
+    if (!imu.rpt.stability_classifier.enable(200000UL, stab_cfg))
         ESP_LOGE(TAG, "Stability Classifier: FAILED");
 }
 
-/**
- * @brief Check calibration status and automatically enable/disable dynamic calibration.
- * @param game_rv Game rotation vector report containing accuracy information
- */
-static void check_and_update_calibration(const bno08x_quat_t &game_rv)
+// One-time assembled-wand calibration following CEVA/Hillcrest Doc 1000-4044:
+//   - Calibrates accelerometer + gyroscope only (Game Rotation Vector ignores mag).
+//   - User holds wand steady in 4-6 orientations (~1s each), then sets it flat
+//     for 2-3s until accuracy reaches MED or HIGH.
+//   - Persists DCD to BNO085 internal flash via dynamic_calibration_save() and
+//     disables dynamic calibration for normal runtime.
+static void run_one_time_calibration(void)
 {
-    // Orientation confidence (what you'd use to decide gesture quality)
-    float orientation_uncertainty_radians = game_rv.rad_accuracy;
-    bool confident_reading = (game_rv.rad_accuracy < 0.05f); // < ~3 degrees
+    ESP_LOGW(TAG, "=== Starting CEVA/Hillcrest One-Time Calibration (Accel + Gyro) ===");
+    ESP_LOGW(TAG, "Hold wand steady in 4-6 orientations (~1s each), then rest flat for 3s.");
+    led_status_set(WAND_LED_CALIBRATING);
 
-    // Calibration status (what you need for "should I calibrate?")
-    // Flag as needing calibration if either accuracy enum is low OR orientation uncertainty is high
-    bool needs_calibration = (game_rv.accuracy == BNO08xAccuracy::LOW ||
-                              game_rv.accuracy == BNO08xAccuracy::UNRELIABLE ||
-                              !confident_reading);
-
-    // Auto-enable/disable dynamic calibration based on current needs
-    static bool calibration_active = false;
-    if (needs_calibration && !calibration_active)
+    // Enable accelerometer + gyroscope dynamic calibration in a single bitmask call
+    if (!imu.dynamic_calibration_enable(BNO08xCalSel::accelerometer | BNO08xCalSel::gyro))
     {
-        ESP_LOGW(TAG, "Calibration needed: %s, uncertainty: %.3f rad - ENABLING automatic calibration",
-                 BNO08xAccuracy_to_str(game_rv.accuracy), orientation_uncertainty_radians);
-        imu.dynamic_calibration_enable(BNO08xCalSel::all);
-        calibration_active = true;
-    }
-    else if (!needs_calibration && calibration_active)
-    {
-        ESP_LOGI(TAG, "Calibration complete: %s, uncertainty: %.3f rad - DISABLING automatic calibration",
-                 BNO08xAccuracy_to_str(game_rv.accuracy), orientation_uncertainty_radians);
-        imu.dynamic_calibration_disable(BNO08xCalSel::all);
-        calibration_active = false;
-    }
-}
-
-// -------------------------------------------------------------------------
-// normalize_gesture: read samples from ring buffer, resample to INFERENCE_WINDOW_SAMPLES,
-// compute relative quaternion, rotate accel/gyro into start frame (orientation-agnostic),
-// and per-channel normalization.
-// Input: start_idx = ring buffer start index, count = number of samples to read.
-// Output: 'out' array of INFERENCE_WINDOW_SAMPLES GestureSample entries.
-// Returns INFERENCE_WINDOW_SAMPLES on success, 0 on failure.
-// -------------------------------------------------------------------------
-static int normalize_gesture(int start_idx, int count, GestureSample *out)
-{
-    // Require at least two samples to interpolate
-    if (!(count >= 2 && count <= RING_CAPACITY))
-    {
-#ifdef DEBUG_SENSOR_DATA
-        ESP_LOGW(TAG, "normalize_gesture FAILED: invalid sample count=%d (need 2-%d)", count, RING_CAPACITY);
-#endif
-        return 0;
+        ESP_LOGE(TAG, "Failed to enable accel+gyro dynamic calibration!");
+        led_status_flash(WAND_LED_SPELL_REJECT, 800);
+        return;
     }
 
-    // Validate we have enough samples in the ring buffer
-    if (count > ring_count)
+    const int64_t start_us = esp_timer_get_time();
+    const int64_t timeout_us = 30000000LL; // 30 s max
+    int64_t stable_high_since = 0;
+    bool converged = false;
+
+    while ((esp_timer_get_time() - start_us) < timeout_us)
     {
-#ifdef DEBUG_SENSOR_DATA
-        ESP_LOGW(TAG, "normalize_gesture FAILED: insufficient samples in ring (have %d, requested %d)", ring_count, count);
-#endif
-        return 0;
-    }
+        vTaskDelay(pdMS_TO_TICKS(100));
+        if (!imu.rpt.rv_game.has_new_data())
+            continue;
 
-    // Get first and last samples from ring buffer
-    RawSample first_sample = ring_get_sample_at(start_idx);
-    RawSample last_sample = ring_get_sample_at(start_idx + count - 1);
+        bno08x_quat_t rv = imu.rpt.rv_game.get_quat();
+        bno08x_accel_t acc = imu.rpt.linear_accelerometer.get();
+        bno08x_gyro_t gyr = imu.rpt.cal_gyro.get();
+        bno08x_stability_classifier_t stab = imu.rpt.stability_classifier.get();
 
-    int64_t t0 = first_sample.timestamp_us;
-    int64_t tN = last_sample.timestamp_us;
-    if (tN <= t0)
-    {
-#ifdef DEBUG_SENSOR_DATA
-        ESP_LOGW(TAG, "normalize_gesture FAILED: invalid timestamps t0=%" PRId64 " tN=%" PRId64, t0, tN);
-#endif
-        return 0;
-    }
+        // Check individual gyro/accel accuracy AND fused GRV accuracy
+        bool acc_ok = (rv.accuracy == BNO08xAccuracy::MED || rv.accuracy == BNO08xAccuracy::HIGH) &&
+                      (gyr.accuracy == BNO08xAccuracy::MED || gyr.accuracy == BNO08xAccuracy::HIGH) &&
+                      (acc.accuracy == BNO08xAccuracy::MED || acc.accuracy == BNO08xAccuracy::HIGH);
+        bool at_rest = (stab.stability == BNO08xStability::ON_TABLE || stab.stability == BNO08xStability::STATIONARY);
 
-    int64_t duration = (int64_t)INFERENCE_WINDOW_MS * 1000; // Use fixed window duration instead of actual captured span
-    if (duration == 0)
-    {
-#ifdef DEBUG_SENSOR_DATA
-        ESP_LOGW(TAG, "normalize_gesture FAILED: zero duration (t0=tN=%" PRId64 ")", t0);
-#endif
-        return 0;
-    }
-
-    // Calculate captured duration to map fixed window into captured time range
-    // This ensures all 800 output samples interpolate within actual captured data
-    int64_t captured_duration = tN - t0;
-
-    // Resample to INFERENCE_WINDOW_SAMPLES using linear interpolation for accel/gyro
-    // and quaternion interpolation (shortest-path sign flip + NLERP/SLERP).
-    int s = 0; // running source index pointer (improves complexity to O(M+N))
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
-    {
-        double alpha = (double)i / (double)(INFERENCE_WINDOW_SAMPLES - 1);
-        // Map fixed output window back into captured time range (unstretch)
-        int64_t captured_target_ts = t0 + (int64_t)llround(alpha * (double)captured_duration);
-        int64_t rel_ts = (int64_t)llround(alpha * (double)duration);
-        out[i].timestamp_ms = (uint32_t)(rel_ts / 1000); // Output timestamp relative to gesture start, in milliseconds
-
-        // Find the bracketing samples in captured time
-        while (s < count - 2)
+        if (acc_ok && at_rest)
         {
-            RawSample s_next = ring_get_sample_at(start_idx + s + 1);
-            if (s_next.timestamp_us < captured_target_ts)
-                s++;
-            else
+            if (stable_high_since == 0)
+                stable_high_since = esp_timer_get_time();
+            else if ((esp_timer_get_time() - stable_high_since) >= 2500000LL)
+            {
+                converged = true;
                 break;
-        }
-        if (s >= count - 1)
-            s = count - 2;
-
-        // Get the two bracketing samples
-        RawSample s_sample = ring_get_sample_at(start_idx + s);
-        RawSample s1_sample = ring_get_sample_at(start_idx + s + 1);
-
-        int64_t ts_s = s_sample.timestamp_us;
-        int64_t ts_s1 = s1_sample.timestamp_us;
-        double span = (double)(ts_s1 - ts_s);
-        double t = 0.0;
-        if (span > 0.0)
-            t = ((double)captured_target_ts - (double)ts_s) / span;
-        if (t < 0.0)
-            t = 0.0;
-        if (t > 1.0)
-            t = 1.0;
-
-        // Linear accel interpolation
-        out[i].ax = lerp(s_sample.ax, s1_sample.ax, (float)t);
-        out[i].ay = lerp(s_sample.ay, s1_sample.ay, (float)t);
-        out[i].az = lerp(s_sample.az, s1_sample.az, (float)t);
-
-        // Linear gyro interpolation
-        out[i].gx = lerp(s_sample.gx, s1_sample.gx, (float)t);
-        out[i].gy = lerp(s_sample.gy, s1_sample.gy, (float)t);
-        out[i].gz = lerp(s_sample.gz, s1_sample.gz, (float)t);
-
-        // Quaternion interpolation with shortest-path sign correction
-        float a_w = s_sample.qw, a_x = s_sample.qx, a_y = s_sample.qy, a_z = s_sample.qz;
-        float b_w = s1_sample.qw, b_x = s1_sample.qx, b_y = s1_sample.qy, b_z = s1_sample.qz;
-
-        float dot = quat_dot(a_w, a_x, a_y, a_z, b_w, b_x, b_y, b_z);
-        if (dot < 0.0f)
-        {
-            b_w = -b_w;
-            b_x = -b_x;
-            b_y = -b_y;
-            b_z = -b_z;
-            dot = -dot;
-        }
-
-        const float SLERP_THRESHOLD = 0.999f;
-        float out_w, out_x, out_y, out_z;
-        if (dot < SLERP_THRESHOLD)
-        {
-            quat_slerp(a_w, a_x, a_y, a_z, b_w, b_x, b_y, b_z, (float)t, &out_w, &out_x, &out_y, &out_z);
+            }
         }
         else
         {
-            quat_nlerp(a_w, a_x, a_y, a_z, b_w, b_x, b_y, b_z, (float)t, &out_w, &out_x, &out_y, &out_z);
+            stable_high_since = 0;
         }
-
-        out[i].qw = out_w;
-        out[i].qx = out_x;
-        out[i].qy = out_y;
-        out[i].qz = out_z;
     }
 
-    // Compute relative quaternions q_rel = q * q0^{-1} to remove absolute orientation
-    float iw = out[0].qw, ix = -out[0].qx, iy = -out[0].qy, iz = -out[0].qz;
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+    if (converged)
     {
-        float qw = out[i].qw, qx = out[i].qx, qy = out[i].qy, qz = out[i].qz;
-        float rw = qw * iw - qx * ix - qy * iy - qz * iz;
-        float rx = qw * ix + qx * iw + qy * iz - qz * iy;
-        float ry = qw * iy - qx * iz + qy * iw + qz * ix;
-        float rz = qw * iz + qx * iy - qy * ix + qz * iw;
-        float rnorm = sqrtf(rw * rw + rx * rx + ry * ry + rz * rz);
-        if (rnorm < 1e-9f)
-            rnorm = 1.0f;
-        out[i].qw = rw / rnorm;
-        out[i].qx = rx / rnorm;
-        out[i].qy = ry / rnorm;
-        out[i].qz = rz / rnorm;
+        ESP_LOGI(TAG, "Calibration converged! Saving DCD to BNO085 flash...");
+        if (imu.dynamic_calibration_save())
+        {
+            ESP_LOGI(TAG, "BNO085 dynamic_calibration_save() succeeded.");
+            led_status_flash(WAND_LED_SPELL_OK, 800);
+        }
+        else
+        {
+            ESP_LOGE(TAG, "BNO085 dynamic_calibration_save() FAILED!");
+            led_status_flash(WAND_LED_SPELL_REJECT, 800);
+        }
     }
-
-    // --- NEW: rotate accel and gyro into the start (reference) frame using q_rel ---
-    // After this step, accel/gyro are expressed in the same canonical frame (start frame),
-    // making the linear/angular signals orientation-agnostic across different initial device poses.
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+    else
     {
-        float qrw = out[i].qw, qrx = out[i].qx, qry = out[i].qy, qrz = out[i].qz;
-
-        // Rotate accel into start frame
-        float ax_s, ay_s, az_s;
-        quat_rotate_vector(qrw, qrx, qry, qrz, out[i].ax, out[i].ay, out[i].az, &ax_s, &ay_s, &az_s);
-
-        // Rotate gyro into start frame
-        float gx_s, gy_s, gz_s;
-        quat_rotate_vector(qrw, qrx, qry, qrz, out[i].gx, out[i].gy, out[i].gz, &gx_s, &gy_s, &gz_s);
-
-        // Replace sensor-frame values with start-frame values
-        out[i].ax = ax_s;
-        out[i].ay = ay_s;
-        out[i].az = az_s;
-        out[i].gx = gx_s;
-        out[i].gy = gy_s;
-        out[i].gz = gz_s;
+        ESP_LOGW(TAG, "Calibration timed out before full convergence; keeping existing DCD.");
+        led_status_flash(WAND_LED_SPELL_REJECT, 800);
     }
 
-    // Per-window normalization for accel and gyro (zero-mean, unit-variance)
-    // NOTE: This preserves the original event-triggered behavior. If you want to
-    // preserve gravity or use global normalization, change this to use stored
-    // training mean/std constants and ensure training uses the same pipeline.
-    float mean_ax = 0, mean_ay = 0, mean_az = 0;
-    float mean_gx = 0, mean_gy = 0, mean_gz = 0;
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
-    {
-        mean_ax += out[i].ax;
-        mean_ay += out[i].ay;
-        mean_az += out[i].az;
-        mean_gx += out[i].gx;
-        mean_gy += out[i].gy;
-        mean_gz += out[i].gz;
-    }
-    mean_ax /= (float)INFERENCE_WINDOW_SAMPLES;
-    mean_ay /= (float)INFERENCE_WINDOW_SAMPLES;
-    mean_az /= (float)INFERENCE_WINDOW_SAMPLES;
-    mean_gx /= (float)INFERENCE_WINDOW_SAMPLES;
-    mean_gy /= (float)INFERENCE_WINDOW_SAMPLES;
-    mean_gz /= (float)INFERENCE_WINDOW_SAMPLES;
-
-    float var_ax = 0, var_ay = 0, var_az = 0;
-    float var_gx = 0, var_gy = 0, var_gz = 0;
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
-    {
-        float dax = out[i].ax - mean_ax;
-        var_ax += dax * dax;
-        float day = out[i].ay - mean_ay;
-        var_ay += day * day;
-        float daz = out[i].az - mean_az;
-        var_az += daz * daz;
-        float dgx = out[i].gx - mean_gx;
-        var_gx += dgx * dgx;
-        float dgy = out[i].gy - mean_gy;
-        var_gy += dgy * dgy;
-        float dgz = out[i].gz - mean_gz;
-        var_gz += dgz * dgz;
-    }
-
-    // Population standard deviation (consistent with original code)
-    var_ax = sqrtf(var_ax / (float)INFERENCE_WINDOW_SAMPLES);
-    var_ay = sqrtf(var_ay / (float)INFERENCE_WINDOW_SAMPLES);
-    var_az = sqrtf(var_az / (float)INFERENCE_WINDOW_SAMPLES);
-    var_gx = sqrtf(var_gx / (float)INFERENCE_WINDOW_SAMPLES);
-    var_gy = sqrtf(var_gy / (float)INFERENCE_WINDOW_SAMPLES);
-    var_gz = sqrtf(var_gz / (float)INFERENCE_WINDOW_SAMPLES);
-
-    const float MIN_STD = 1e-3f;
-    if (var_ax < MIN_STD)
-        var_ax = MIN_STD;
-    if (var_ay < MIN_STD)
-        var_ay = MIN_STD;
-    if (var_az < MIN_STD)
-        var_az = MIN_STD;
-    if (var_gx < MIN_STD)
-        var_gx = MIN_STD;
-    if (var_gy < MIN_STD)
-        var_gy = MIN_STD;
-    if (var_gz < MIN_STD)
-        var_gz = MIN_STD;
-
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
-    {
-        out[i].ax = (out[i].ax - mean_ax) / var_ax;
-        out[i].ay = (out[i].ay - mean_ay) / var_ay;
-        out[i].az = (out[i].az - mean_az) / var_az;
-        out[i].gx = (out[i].gx - mean_gx) / var_gx;
-        out[i].gy = (out[i].gy - mean_gy) / var_gy;
-        out[i].gz = (out[i].gz - mean_gz) / var_gz;
-        // quaternions remain unit-length and are left as-is (they encode relative orientation)
-    }
-
-#ifdef DEBUG_SENSOR_DATA
-    ESP_LOGD(TAG, "normalize_gesture SUCCESS: processed %d samples over duration %" PRId64 " µs", count, duration);
-#endif
-
-    return INFERENCE_WINDOW_SAMPLES;
+    // Per CEVA/Hillcrest guidance: disable dynamic calibration & autosave during active runtime
+    imu.dynamic_calibration_autosave_disable();
+    imu.dynamic_calibration_disable(BNO08xCalSel::all);
+    ESP_LOGI(TAG, "Dynamic calibration disabled for normal runtime.");
 }
 
-// -------------------------------------------------------------------------
-// Gesture state machine
-// -------------------------------------------------------------------------
+// =========================================================================
+// Deep Sleep GPIO Hold / Release Helpers (OMGS3 RTC GPIOs)
+// =========================================================================
+static void release_bno_deep_sleep_holds(void)
+{
+    if (WAND_BNO_CS_GPIO != GPIO_NUM_NC)
+        gpio_hold_dis(WAND_BNO_CS_GPIO);
+    if (WAND_BNO_RST_GPIO != GPIO_NUM_NC)
+        gpio_hold_dis(WAND_BNO_RST_GPIO);
+    if (WAND_BNO_WAKE_GPIO != GPIO_NUM_NC)
+        gpio_hold_dis(WAND_BNO_WAKE_GPIO);
+    if (WAND_BNO_HINTN_GPIO != GPIO_NUM_NC && rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
+        rtc_gpio_deinit(WAND_BNO_HINTN_GPIO);
+}
+
+static void latch_bno_pins_for_deep_sleep(void)
+{
+    // Hold CS HIGH, RST HIGH, and PS0/WAKE HIGH through deep sleep so the BNO085
+    // neither resets, selects SPI accidentally, nor sees a floating WAKE line.
+    // Note: CS is already idle HIGH on the SPI bus; gpio_hold_en() freezes it
+    // cleanly at HIGH without detaching the peripheral.
+    if (WAND_BNO_CS_GPIO != GPIO_NUM_NC)
+    {
+        gpio_hold_en(WAND_BNO_CS_GPIO);
+    }
+    if (WAND_BNO_RST_GPIO != GPIO_NUM_NC)
+    {
+        gpio_set_level(WAND_BNO_RST_GPIO, 1);
+        gpio_hold_en(WAND_BNO_RST_GPIO);
+    }
+    if (WAND_BNO_WAKE_GPIO != GPIO_NUM_NC)
+    {
+        gpio_set_level(WAND_BNO_WAKE_GPIO, 1);
+        gpio_hold_en(WAND_BNO_WAKE_GPIO);
+    }
+}
+
+// =========================================================================
+// Deep Sleep Entry (ON_TABLE inactivity)
+// =========================================================================
+static void enter_deep_sleep(void)
+{
+    if (WAND_BNO_HINTN_GPIO == GPIO_NUM_NC)
+    {
+        ESP_LOGD(TAG, "Deep sleep skipped: WAND_BNO_HINTN_GPIO is GPIO_NUM_NC");
+        return;
+    }
+
+    // Never sleep while the user is actively configuring Wi-Fi via SoftAP portal
+    if (wifi_mgr_is_portal_active())
+    {
+        ESP_LOGD(TAG, "Deep sleep deferred while Wi-Fi provisioning portal is active");
+        return;
+    }
+
+    ESP_LOGI(TAG, "Wand ON_TABLE for %d s -> entering wake-on-motion deep sleep (HINTN=GPIO %d, WAKE=GPIO %d)",
+             DEEP_SLEEP_ON_TABLE_MS / 1000, (int)WAND_BNO_HINTN_GPIO, (int)WAND_BNO_WAKE_GPIO);
+
+    // 1. Flush pending HA events on Core 0 and disconnect Wi-Fi cleanly (caches BSSID/channel to RTC)
+    ha_task_prepare_sleep(pdMS_TO_TICKS(1500));
+    wifi_mgr_prepare_deep_sleep();
+
+    // 2. Cut LED power rails (external tip LED + OMGS3 onboard RGB_PWR IO34/IO35) and enable per-pin holds
+    led_status_power_off();
+
+    // 3. Put BNO085 into SH-2 Sleep with accel-only STABILITY_DETECTOR (~0.13 mA total!),
+    //    drain pending SHTP packets until HINTN settles HIGH, and suspend the HINTN ISR.
+    if (!imu.enter_wake_on_motion_sleep(BNO08xWakeSource::STABILITY_DETECTOR, 500UL, 100000UL))
+    {
+        ESP_LOGW(TAG, "BNO085 wake-on-motion sleep aborted (motion during settle); restarting cleanly to resume networking");
+        esp_restart();
+        return;
+    }
+
+    // 4. Latch BNO085 RTC control pins (CS, RST, PS0/WAKE) HIGH and enable global
+    //    digital GPIO deep-sleep hold so non-RTC pins (OMGS3 IO34/IO35, tip LEDs)
+    //    remain latched across deep sleep.
+    latch_bno_pins_for_deep_sleep();
+    gpio_deep_sleep_hold_en();
+
+    // 5. Arm EXT0 active-LOW wakeup on HINTN (GPIO 14 = RTC_GPIO14) FIRST so the
+    //    pin is switched to the RTC IO mux before configuring RTC pull resistors.
+    ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(WAND_BNO_HINTN_GPIO, 0));
+    if (rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
+    {
+        ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(WAND_BNO_HINTN_GPIO));
+        ESP_ERROR_CHECK(rtc_gpio_pullup_en(WAND_BNO_HINTN_GPIO));
+    }
+
+    esp_deep_sleep_start();
+}
+
+// =========================================================================
+// Gesture Capture Processing Helper
+// =========================================================================
+static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int64_t gesture_start_ts)
+{
+    int total_samples = PRE_TRIGGER_SAMPLES + samples_since_trigger + 1;
+    if (total_samples > RING_CAPACITY)
+        total_samples = RING_CAPACITY;
+    if (total_samples > ring_count)
+        total_samples = ring_count;
+
+    int start_idx = ring_head - total_samples;
+    start_idx %= RING_CAPACITY;
+    if (start_idx < 0)
+        start_idx += RING_CAPACITY;
+
+    int copied = ring_copy_contiguous(start_idx, total_samples, capture_scratch);
+    int onset_hint = copied - 1 - samples_since_trigger;
+    if (onset_hint < 0)
+        onset_hint = 0;
+
+    GestureWindow *win = gesture_window_acquire(pdMS_TO_TICKS(50));
+    if (!win)
+    {
+        ESP_LOGW(TAG, "No free GestureWindow slots (downstream busy); dropping capture");
+        led_status_flash(WAND_LED_SPELL_REJECT, 450);
+        return;
+    }
+
+    int n = normalize_raw_gesture(capture_scratch, copied, onset_hint, win);
+    if (n == INFERENCE_WINDOW_SAMPLES)
+    {
+        if (xQueueSend(g_fusion_queue, &win, pdMS_TO_TICKS(50)) == pdTRUE)
+        {
+            uint32_t total_ms = (uint32_t)((now - gesture_start_ts) / 1000LL);
+            ESP_LOGI(TAG, "Emitted %d-pt 2D gesture (raw=%d, active=%u ms, total=%u ms, arc=%.2f rad, rms=%.2f rad)",
+                     n, copied, (unsigned)win->duration_ms, (unsigned)total_ms,
+                     win->total_arc_rad, win->rms_scale_rad);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "g_fusion_queue send failed; releasing window");
+            gesture_window_release(win);
+        }
+    }
+    else
+    {
+        ESP_LOGI(TAG, "Gesture rejected by normalizer (arc < %.2f rad or degenerate, raw=%d)",
+                 MIN_GESTURE_ARC_RAD, copied);
+        gesture_window_release(win);
+        led_status_flash(WAND_LED_SPELL_REJECT, 450);
+    }
+}
+
+// =========================================================================
+// Gesture State Machine
+// =========================================================================
 enum class GestureState
 {
-    IDLE,      // waiting for motion to start
-    ACTIVE,    // motion detected, collecting samples
-    COMPLETING // motion stopped, collecting final samples before processing
+    SETTLING,   // Just picked up from table or booted; waiting for brief handheld pause
+    IDLE,       // Armed and ready for spell motion
+    ACTIVE,     // Motion detected inside aiming cone; collecting samples
+    COMPLETING, // Max duration hit while still moving; collecting brief tail
+    COOLDOWN    // Waiting for brief stillness after emission before re-arming
 };
 
-// -------------------------------------------------------------------------
-// Main gesture processing task
-// - Always push samples into ring buffer.
-// - Use detector to mark trigger index (pre-trigger).
-// - On gesture end, wait up to POST_PADDING_MS for post gesture samples, then assemble
-//   a normalized gesture window starting at trigger_index - PRE_TRIGGER_SAMPLES.
-// -------------------------------------------------------------------------
 static void gesture_task(void *arg)
 {
-    ESP_LOGI(TAG, "Entering gesture_task (window=%d milliseconds, %d ms at %d Hz)", INFERENCE_WINDOW_SAMPLES, INFERENCE_WINDOW_MS, IMU_RATE_HZ);
+    ESP_LOGI(TAG, "Entering gesture_task (IMU=%d Hz, output=%d arc-length samples x %d ch)",
+             IMU_RATE_HZ, INFERENCE_WINDOW_SAMPLES, GESTURE_FEATURE_CHANNELS);
 
-    GestureState state = GestureState::IDLE;
+    GestureState state = GestureState::SETTLING;
+    int64_t settle_still_start_ts = 0;
     int64_t gesture_start_ts = 0;
+    int64_t stillness_start_ts = 0;
+    int64_t cooldown_still_start_ts = 0;
     int64_t gesture_complete_deadline = 0;
-    int64_t last_motion_ts = 0;
+    int64_t on_table_since_ts = 0;
     float smoothed_motion_energy = 0.0f;
 
-    int trigger_ring_index = -1; // absolute ring index of trigger sample
     int samples_since_trigger = 0;
+    bool imu_ready = false;
+    BNO08xStability last_stability = BNO08xStability::UNDEFINED;
 
-    TickType_t last_wake = xTaskGetTickCount();
+    led_status_set(WAND_LED_WAKING);
 
     for (;;)
     {
-        vTaskDelayUntil(&last_wake, pdMS_TO_TICKS(1000 / IMU_RATE_HZ));
+        // Event-driven wakeup from BNO08x driver (avoids polling drift and enables tickless light sleep)
+        if (!imu.data_available())
+        {
+            ESP_LOGW(TAG, "IMU data_available() timeout; waiting for reports...");
+            continue;
+        }
+
         int64_t now = esp_timer_get_time();
 
-#if DEBUG_SENSOR_DATA
-        // Track actual update frequency for each report type
-        static int64_t freq_window_start = 0;
-        static int rv_update_count = 0;
-        static int la_update_count = 0;
-        static int cg_update_count = 0;
-        static int sc_update_count = 0;
-        static int sample_count = 0;
-
-        if (freq_window_start == 0)
-            freq_window_start = now;
-
-        // Count updates when new data arrives
-        if (imu.rpt.rv_game.has_new_data())
-            rv_update_count++;
-        if (imu.rpt.linear_accelerometer.has_new_data())
-            la_update_count++;
-        if (imu.rpt.cal_gyro.has_new_data())
-            cg_update_count++;
-        if (imu.rpt.stability_classifier.has_new_data())
-            sc_update_count++;
-
-        sample_count++;
-
-        // Log frequency every ~1 second
-        int64_t window_elapsed = now - freq_window_start;
-        if (window_elapsed >= 1000000) // ~1 second in microseconds
+        // Handle explicit one-time calibration request while not mid-spell
+        if (s_calibration_requested && (state == GestureState::IDLE || state == GestureState::SETTLING))
         {
-            int rv_freq = (rv_update_count * 1000000) / window_elapsed;
-            int la_freq = (la_update_count * 1000000) / window_elapsed;
-            int cg_freq = (cg_update_count * 1000000) / window_elapsed;
-            int sc_freq = (sc_update_count * 1000000) / window_elapsed;
-            ESP_LOGI(TAG, "Actual update frequency (%.2f s) - RV: %d Hz | LA: %d Hz | CG: %d Hz | SC: %d Hz",
-                     window_elapsed / 1000000.0f, rv_freq, la_freq, cg_freq, sc_freq);
-
-            // Reset counters
-            freq_window_start = now;
-            rv_update_count = 0;
-            la_update_count = 0;
-            cg_update_count = 0;
-            sc_update_count = 0;
-            sample_count = 0;
+            s_calibration_requested = false;
+            run_one_time_calibration();
+            state = GestureState::SETTLING;
+            settle_still_start_ts = 0;
+            continue;
         }
-#endif // DEBUG_SENSOR_DATA
 
-        // Always read reports, even if some are stale
-        // Sample rate consistency matters more than perfect freshness
+        // Gate specifically on fresh Game Rotation Vector to prevent stale-quaternion skew
+        if (!imu.rpt.rv_game.has_new_data())
+            continue;
+
         bno08x_quat_t game_rv = imu.rpt.rv_game.get_quat();
         bno08x_accel_t lin_accel = imu.rpt.linear_accelerometer.get();
         bno08x_gyro_t gyro = imu.rpt.cal_gyro.get();
 
-        RawSample s;
+        // Guard against invalid startup quaternion
+        float quat_norm2 = game_rv.real * game_rv.real + game_rv.i * game_rv.i +
+                           game_rv.j * game_rv.j + game_rv.k * game_rv.k;
+        if (!isfinite(quat_norm2) || quat_norm2 < 0.25f)
+            continue;
+
+        if (!imu_ready)
+        {
+            imu_ready = true;
+            ESP_LOGI(TAG, "BNO08x quaternion valid (accuracy=%s), waiting for pickup settle",
+                     BNO08xAccuracy_to_str(game_rv.accuracy));
+        }
+
+        RawImuSample s = {};
         s.timestamp_us = now;
         s.ax = lin_accel.x;
         s.ay = lin_accel.y;
@@ -625,193 +461,224 @@ static void gesture_task(void *arg)
         s.qy = game_rv.j;
         s.qz = game_rv.k;
 
-        // Push into ring buffer
         ring_push_sample(&s);
 
-        // Check and update calibration status
-        check_and_update_calibration(game_rv);
-
-#ifdef DEBUG_SENSOR_DATA
-        // Validate data bounds to catch sensor errors/glitches
-        const float ACCEL_MAX = 30.0f; // m/s² (typical air gesture ~5-30 m/s², impacts >50 m/s²)
-        const float GYRO_MAX = 500.0f; // deg/s
-        const float QUAT_MIN = 0.9f;   // Unit quaternion magnitude should be ~1.0
-        const float QUAT_MAX = 1.1f;
-
-        float quat_mag = sqrtf(game_rv.real * game_rv.real + game_rv.i * game_rv.i +
-                               game_rv.j * game_rv.j + game_rv.k * game_rv.k);
-
-        bool accel_valid = (fabsf(lin_accel.x) < ACCEL_MAX) &&
-                           (fabsf(lin_accel.y) < ACCEL_MAX) &&
-                           (fabsf(lin_accel.z) < ACCEL_MAX);
-
-        bool gyro_valid = (fabsf(gyro.x) < GYRO_MAX) &&
-                          (fabsf(gyro.y) < GYRO_MAX) &&
-                          (fabsf(gyro.z) < GYRO_MAX);
-
-        bool quat_valid = (quat_mag >= QUAT_MIN) && (quat_mag <= QUAT_MAX);
-
-        if (!accel_valid || !gyro_valid || !quat_valid)
+        // Track BNO085 stability classifier for pickup gating and ON_TABLE deep sleep
+        bno08x_stability_classifier_t stab = imu.rpt.stability_classifier.get();
+        if (stab.stability != last_stability)
         {
-            ESP_LOGW(TAG, "Invalid sensor data: accel_ok=%s gyro_ok=%s quat_ok=%s (mag=%.4f)",
-                     accel_valid ? "true" : "false",
-                     gyro_valid ? "true" : "false",
-                     quat_valid ? "true" : "false",
-                     quat_mag);
-        }
-#endif // DEBUG_SENSOR_DATA
+            ESP_LOGI(TAG, "Stability: %s -> %s",
+                     BNO08xStability_to_str(last_stability),
+                     BNO08xStability_to_str(stab.stability));
 
-        // log stability classifier changes (I intend to use this to do power management in the future, but for now it’s just informational)
-#ifndef POWER_MANAGEMENT
-        static BNO08xStability last_stability = BNO08xStability::UNDEFINED;
-        bno08x_stability_classifier_t stability = imu.rpt.stability_classifier.get();
-        if (stability.stability != last_stability)
+            if (last_stability == BNO08xStability::ON_TABLE &&
+                stab.stability != BNO08xStability::ON_TABLE)
+            {
+                ESP_LOGI(TAG, "Wand picked up -> SETTLING");
+                state = GestureState::SETTLING;
+                settle_still_start_ts = 0;
+                on_table_since_ts = 0;
+                led_status_set(WAND_LED_WAKING);
+            }
+            last_stability = stab.stability;
+        }
+
+        if (stab.stability == BNO08xStability::ON_TABLE)
         {
-            ESP_LOGI(TAG, "Stability changed to: %s", BNO08xStability_to_str(stability.stability));
-            last_stability = stability.stability;
+            if (on_table_since_ts == 0)
+                on_table_since_ts = now;
+            else if (s_allow_deep_sleep &&
+                     (now - on_table_since_ts) >= (int64_t)DEEP_SLEEP_ON_TABLE_MS * 1000LL)
+            {
+                enter_deep_sleep();
+                on_table_since_ts = now;
+            }
         }
-#endif // POWER_MANAGEMENT
-
-        // ------------------------------------------
-        // Detect when we start to cast a spell
-        // ------------------------------------------
-
-        // Compute motion energy from linear acceleration magnitude (sensor frame)
-        float accel_mag = sqrtf(s.ax * s.ax + s.ay * s.ay + s.az * s.az);
-#ifdef DEBUG_SENSOR_DATA
-        if (accel_mag > 50.0)
+        else
         {
-            ESP_LOGW(TAG, "High accel magnitude: %.3f m/s²", accel_mag);
+            on_table_since_ts = 0;
         }
-#endif // DEBUG_SENSOR_DATA
 
-        // Low-pass filter on motion energy for stability
-        smoothed_motion_energy = (1.0f - SMOOTH_ALPHA) * smoothed_motion_energy + SMOOTH_ALPHA * accel_mag;
+        // Combined orientation-invariant motion energy
+        float raw_energy = compute_motion_energy(s.ax, s.ay, s.az, s.gx, s.gy, s.gz);
+        smoothed_motion_energy = (1.0f - SMOOTH_ALPHA) * smoothed_motion_energy + SMOOTH_ALPHA * raw_energy;
 
-        bool moving = smoothed_motion_energy > MOVING_START_THRESH;
-        if (moving)
-            last_motion_ts = now;
+        const bool motion_above_start = (smoothed_motion_energy > MOVING_START_THRESH);
+        const bool motion_below_stop  = (smoothed_motion_energy < MOVING_STOP_THRESH);
 
         // =====================================================================
-        // Gesture state machine
+        // State Machine
         // =====================================================================
         switch (state)
         {
-        // -----------------------------------------------
-        // IDLE: waiting for motion to start
-        // -----------------------------------------------
-        case GestureState::IDLE:
+        case GestureState::SETTLING:
         {
-            if (moving)
+            if (motion_below_stop && stab.stability != BNO08xStability::ON_TABLE)
             {
-                // Ensure we have enough pre-trigger samples in the ring buffer
-                if (ring_count >= PRE_TRIGGER_SAMPLES)
+                if (settle_still_start_ts == 0)
+                    settle_still_start_ts = now;
+                else if ((now - settle_still_start_ts) >= (int64_t)SETTLE_STILL_MS * 1000LL &&
+                         ring_count >= PRE_TRIGGER_SAMPLES)
                 {
-                    ESP_LOGI(TAG, "Transition to ACTIVE (motion detected: %.3f m/s²)", smoothed_motion_energy);
-                    state = GestureState::ACTIVE;
-                    gesture_start_ts = now;
-                    trigger_ring_index = ring_index_of_last_sample();
-                    samples_since_trigger = 0;
+                    ESP_LOGI(TAG, "Settled -> IDLE (armed)");
+                    state = GestureState::IDLE;
+                    led_status_set(WAND_LED_ARMED);
                 }
-                else
-                {
-                    ESP_LOGD(TAG, "Motion detected but insufficient pre-trigger samples: have %d, need %d", ring_count, PRE_TRIGGER_SAMPLES);
-                }
+            }
+            else
+            {
+                settle_still_start_ts = 0;
+                if (stab.stability == BNO08xStability::ON_TABLE)
+                    led_status_set(WAND_LED_OFF);
             }
             break;
         }
 
-        // -----------------------------------------------
-        // ACTIVE: motion detected, collecting samples
-        // -----------------------------------------------
+        case GestureState::IDLE:
+        {
+            if (stab.stability == BNO08xStability::ON_TABLE)
+            {
+                led_status_set(WAND_LED_OFF);
+                break;
+            }
+
+            if (motion_above_start && ring_count >= PRE_TRIGGER_SAMPLES)
+            {
+                float pitch_deg = compute_wand_pitch_deg(s.qw, s.qx, s.qy, s.qz);
+                if (pitch_deg < AIM_PITCH_MIN_DEG || pitch_deg > AIM_PITCH_MAX_DEG)
+                {
+                    ESP_LOGD(TAG, "Motion ignored outside aiming cone (pitch=%.1f deg)", pitch_deg);
+                    break;
+                }
+
+                ESP_LOGI(TAG, "IDLE -> ACTIVE (energy=%.2f, pitch=%.1f deg)",
+                         smoothed_motion_energy, pitch_deg);
+                state = GestureState::ACTIVE;
+                gesture_start_ts = now;
+                stillness_start_ts = 0;
+                samples_since_trigger = 0;
+                led_status_set(WAND_LED_ACTIVE);
+            }
+            break;
+        }
+
         case GestureState::ACTIVE:
         {
             samples_since_trigger++;
 
-            uint32_t gesture_ms = (uint32_t)((now - gesture_start_ts) / 1000);
-            bool gesture_long_enough = (gesture_ms >= MIN_GESTURE_MS);
-            bool time_exceeded = (gesture_ms > MAX_GESTURE_MS);
-            bool motion_stopped = (smoothed_motion_energy < MOVING_STOP_THRESH);
-            bool stillness_duration_exceeded = motion_stopped ? ((now - last_motion_ts) > (STILLNESS_END_MS * 1000)) : false;
-
-            if ((stillness_duration_exceeded || time_exceeded) && gesture_long_enough)
+            if (motion_below_stop)
             {
-                ESP_LOGI(TAG, "Transition to COMPLETING (motion stopped after %d ms)", gesture_ms);
-                state = GestureState::COMPLETING;
-                gesture_complete_deadline = now + (POST_PADDING_MS * 1000);
+                if (stillness_start_ts == 0)
+                    stillness_start_ts = now;
             }
-            else if (stillness_duration_exceeded && !gesture_long_enough)
+            else
             {
-                ESP_LOGI(TAG, "Transition to IDLE (Gesture rejected: too short (%d ms, need %d ms))", gesture_ms, MIN_GESTURE_MS);
-                state = GestureState::IDLE;
+                stillness_start_ts = 0;
             }
-            break;
-        }
 
-        // -----------------------------------------------
-        // COMPLETING: motion stopped or exceeded max duration, collecting post-padding
-        // -----------------------------------------------
-        case GestureState::COMPLETING:
-        {
-            samples_since_trigger++;
+            const bool stillness_exceeded =
+                (stillness_start_ts != 0) &&
+                ((now - stillness_start_ts) >= (int64_t)STILLNESS_END_MS * 1000LL);
 
-            // if we’ve reached the deadline for post-trigger samples, attempt to process the gesture
-            if (now >= gesture_complete_deadline)
+            const uint32_t elapsed_ms = (uint32_t)((now - gesture_start_ts) / 1000LL);
+            const bool time_exceeded = (elapsed_ms >= MAX_GESTURE_MS);
+            const bool buffer_limit_reached =
+                (PRE_TRIGGER_SAMPLES + samples_since_trigger + POST_PADDING_SAMPLES >= RING_CAPACITY - 8);
+
+            if (stillness_exceeded || time_exceeded || buffer_limit_reached)
             {
-                // Compute start index = trigger_ring_index - PRE_TRIGGER_SAMPLES
-                int start_idx = trigger_ring_index - PRE_TRIGGER_SAMPLES;
-                start_idx %= RING_CAPACITY;
-                if (start_idx < 0)
-                    start_idx += RING_CAPACITY;
+                int64_t active_end_ts = (stillness_start_ts != 0) ? stillness_start_ts : now;
+                uint32_t active_ms = (active_end_ts > gesture_start_ts)
+                                         ? (uint32_t)((active_end_ts - gesture_start_ts) / 1000LL)
+                                         : 0;
 
-                // cap our sample count to the max that normalize_gesture can handle
-                // as we may get a few more since our logic is time based not sample-based
-                int total_samples = PRE_TRIGGER_SAMPLES + samples_since_trigger;
-                if (total_samples > INFERENCE_WINDOW_SAMPLES)
-                    total_samples = INFERENCE_WINDOW_SAMPLES;
-
-                // static so we don't exceed stack usage
-                static GestureSample norm[INFERENCE_WINDOW_SAMPLES];
-                int n = normalize_gesture(start_idx, total_samples, norm);
-                if (n == INFERENCE_WINDOW_SAMPLES)
+                if (active_ms < MIN_GESTURE_MS)
                 {
-                    // Send normalized gesture samples
-                    for (int i = 0; i < n; i++)
-                    {
-                        if (xQueueSend(g_fusion_queue, &norm[i], 0) != pdTRUE)
-                        {
-                            vTaskDelay(pdMS_TO_TICKS(10));
-                            if (xQueueSend(g_fusion_queue, &norm[i], 0) != pdTRUE)
-                            {
-                                ESP_LOGW(TAG, "fusion_queue full, dropping sample %d of %d", i, n);
-                            }
-                        }
-                    }
-                    uint32_t final_gesture_ms = (uint32_t)((now - gesture_start_ts) / 1000);
-                    ESP_LOGI(TAG, "Gesture accepted: %d-sample window (duration=%d ms)", n, final_gesture_ms);
+                    ESP_LOGI(TAG, "Gesture rejected: too short (active=%u ms < %d ms)",
+                             (unsigned)active_ms, MIN_GESTURE_MS);
+                    state = GestureState::IDLE;
+                    led_status_set(WAND_LED_ARMED);
+                }
+                else if (stillness_exceeded)
+                {
+                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
+                    state = GestureState::COOLDOWN;
+                    cooldown_still_start_ts = now;
+                    led_status_set(WAND_LED_ARMED);
                 }
                 else
                 {
-                    ESP_LOGW(TAG, "Normalization failed, dropping gesture");
+                    ESP_LOGI(TAG, "ACTIVE -> COMPLETING (max duration / buffer limit)");
+                    state = GestureState::COMPLETING;
+                    gesture_complete_deadline = now + (int64_t)POST_PADDING_MS * 1000LL;
                 }
-
-                // Transition back to IDLE
-                ESP_LOGI(TAG, "Transition to IDLE");
-                state = GestureState::IDLE;
-                smoothed_motion_energy = 0.0f; // reset filter to avoid immediately retriggering on residual motion
             }
             break;
         }
-        } // end switch(state)
+
+        case GestureState::COMPLETING:
+        {
+            samples_since_trigger++;
+            int total_samples = PRE_TRIGGER_SAMPLES + samples_since_trigger + 1;
+            const bool buffer_full = (total_samples >= RING_CAPACITY - 2);
+
+            if (now >= gesture_complete_deadline || buffer_full)
+            {
+                process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
+                state = GestureState::COOLDOWN;
+                cooldown_still_start_ts = 0;
+                led_status_set(WAND_LED_ARMED);
+            }
+            break;
+        }
+
+        case GestureState::COOLDOWN:
+        {
+            if (motion_below_stop)
+            {
+                if (cooldown_still_start_ts == 0)
+                    cooldown_still_start_ts = now;
+                else if ((now - cooldown_still_start_ts) >= (int64_t)COOLDOWN_STILL_MS * 1000LL)
+                {
+                    ESP_LOGD(TAG, "COOLDOWN -> IDLE");
+                    state = GestureState::IDLE;
+                }
+            }
+            else
+            {
+                cooldown_still_start_ts = 0;
+            }
+            break;
+        }
+        }
     }
 }
 
-// -------------------------------------------------------------------------
-// Task Initialization
-// -------------------------------------------------------------------------
+void gesture_task_set_allow_deep_sleep(bool allow)
+{
+    s_allow_deep_sleep = allow;
+}
+
+void gesture_task_request_calibration(void)
+{
+    s_calibration_requested = true;
+}
+
 void gesture_task_start(void)
 {
-    ESP_LOGI(TAG, "Initializing BNO08x IMU...");
+    // Release any deep-sleep GPIO holds on CS, RST, WAKE, and HINTN before initializing SPI/GPIO
+    release_bno_deep_sleep_holds();
+
+    esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
+    if (wake_cause == ESP_SLEEP_WAKEUP_EXT0)
+    {
+        ESP_LOGI(TAG, "Woke from deep sleep via BNO085 wake-on-motion (HINTN GPIO %d)", (int)WAND_BNO_HINTN_GPIO);
+    }
+
+    ESP_LOGI(TAG, "Initializing BNO08x IMU (DI=%d, SDA=%d, SCL=%d, CS=%d, WAKE=%d, RST=%d, HINT=%d)...",
+             CONFIG_ESP32_BNO08X_GPIO_DI, CONFIG_ESP32_BNO08X_GPIO_SDA, CONFIG_ESP32_BNO08X_GPIO_SCL,
+             CONFIG_ESP32_BNO08X_GPIO_CS, CONFIG_ESP32_BNO08X_GPIO_WAKE, CONFIG_ESP32_BNO08X_GPIO_RST,
+             CONFIG_ESP32_BNO08X_GPIO_HINT);
 
     if (!imu.initialize())
     {
@@ -819,14 +686,15 @@ void gesture_task_start(void)
         return;
     }
 
-    // Enable dynamic calibration autosave - calibration persists in device's internal flash
-    imu.dynamic_calibration_autosave_enable();
+    // Per CEVA/Hillcrest guidance: disable runtime dynamic calibration & autosave.
+    // Saved DCD loads automatically from BNO085 flash, and stationary gyro bias
+    // still updates automatically when the wand rests.
+    imu.dynamic_calibration_autosave_disable();
+    imu.dynamic_calibration_disable(BNO08xCalSel::all);
 
-    // set desired reports and rates
     imu.disable_all_reports();
     set_reports();
 
-    // Start gesture processing task
     xTaskCreatePinnedToCore(
         gesture_task,
         TAG,
@@ -836,5 +704,5 @@ void gesture_task_start(void)
         NULL,
         GESTURE_TASK_CORE);
 
-    ESP_LOGI(TAG, "gesture_task created and running (IMU output)");
+    ESP_LOGI(TAG, "gesture_task started on Core %d", GESTURE_TASK_CORE);
 }

@@ -1,158 +1,323 @@
 #include "inference_task.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_timer.h"
+#include "esp_log.h"
 #include "queues.h"
 #include "data_types.h"
+#include "led_status.h"
 #include "model.h"
-#include "esp_log.h"
+
 #include <string.h>
 #include <math.h>
+#include <stdint.h>
+#include <inttypes.h>
 
 #include "tensorflow/lite/micro/micro_interpreter.h"
 #include "tensorflow/lite/micro/micro_mutable_op_resolver.h"
 #include "tensorflow/lite/schema/schema_generated.h"
 
-// -----------------------------
-// Task Configuration
-// -----------------------------
+// =========================================================================
+// Task & Acceptance Threshold Configuration
+// =========================================================================
 static const char *TAG = "inference_task";
-#define INFER_TASK_CORE 1
-#define INFER_TASK_PRIORITY 5
-#define INFER_TASK_STACK (12 * 1024)
+#define INFER_TASK_CORE      1
+#define INFER_TASK_PRIORITY  3 // Below gesture_task (4) and BNO08x tasks (5, 6, 7)
+#define INFER_TASK_STACK     (10 * 1024)
 
-#define FEATURE_COUNT 2 // tip_x, tip_y
+// Anti-false-positive gating (buttonless wand):
+//   - Top-1 softmax probability must reach >= 0.85
+//   - Margin (Top-1 - Top-2) must reach >= 0.30
+//   - Class 0 (GESTURE_NONE / negative) is always rejected
+#define CONFIDENCE_THRESHOLD 0.85f
+#define MARGIN_THRESHOLD     0.30f
 
-#define CONFIDENCE_THRESHOLD 0.70f // tune as needed
-
-static const int kTensorArenaSize = 60 * 1024;
-static uint8_t tensor_arena[kTensorArenaSize];
+// 36 KB tensor arena is ample for a [1, 64, 1, 4] INT8 Depthwise-Separable Conv2D
+// (typical arena usage is ~12-20 KB) while saving 24 KB of DRAM over the old 60 KB arena.
+static const int kTensorArenaSize = 36 * 1024;
+alignas(16) static uint8_t tensor_arena[kTensorArenaSize];
 
 static const tflite::Model *model = NULL;
 static tflite::MicroInterpreter *interpreter = NULL;
 static TfLiteTensor *input_tensor = NULL;
 
-// ---------------------------------------------------------
-// TFLM init
-// ---------------------------------------------------------
-static void tflm_init(void)
+// =========================================================================
+// TFLite Micro Initialization
+// =========================================================================
+static bool validate_input_shape(const TfLiteTensor *t)
+{
+    if (!t || !t->dims)
+        return false;
+
+    // Accept preferred 4D Conv2D shape [1, 64, 1, 4] (triggers ESP-NN SIMD kernels)
+    if (t->dims->size == 4 &&
+        t->dims->data[0] == 1 &&
+        t->dims->data[1] == INFERENCE_WINDOW_SAMPLES &&
+        t->dims->data[2] == 1 &&
+        t->dims->data[3] == GESTURE_FEATURE_CHANNELS)
+    {
+        return true;
+    }
+
+    // Also accept 3D shape [1, 64, 4] if an alternative 1D architecture is exported
+    if (t->dims->size == 3 &&
+        t->dims->data[0] == 1 &&
+        t->dims->data[1] == INFERENCE_WINDOW_SAMPLES &&
+        t->dims->data[2] == GESTURE_FEATURE_CHANNELS)
+    {
+        return true;
+    }
+
+    return false;
+}
+
+static bool tflm_init(void)
 {
     model = tflite::GetModel(g_model);
-    configASSERT(model->version() == TFLITE_SCHEMA_VERSION);
+    if (model == NULL || model->version() != TFLITE_SCHEMA_VERSION)
+    {
+        ESP_LOGE(TAG, "Invalid TFLite model schema version (got %" PRIu32 ", expected %d)",
+                 model ? model->version() : 0U, TFLITE_SCHEMA_VERSION);
+        return false;
+    }
 
-    static tflite::MicroMutableOpResolver<8> resolver;
+    // Op set covers Depthwise-Separable Conv2D + GlobalAveragePooling2D + Dense + INT8 quant
+    static tflite::MicroMutableOpResolver<12> resolver;
     resolver.AddConv2D();
     resolver.AddDepthwiseConv2D();
     resolver.AddFullyConnected();
     resolver.AddReshape();
     resolver.AddMaxPool2D();
-    resolver.AddUnidirectionalSequenceLSTM();
+    resolver.AddAveragePool2D();
+    resolver.AddMean();
+    resolver.AddAdd();
+    resolver.AddMul();
     resolver.AddSoftmax();
     resolver.AddQuantize();
+    resolver.AddDequantize();
 
     static tflite::MicroInterpreter static_interpreter(
         model, resolver, tensor_arena, kTensorArenaSize);
 
     interpreter = &static_interpreter;
 
-    TfLiteStatus alloc_status = interpreter->AllocateTensors();
-    configASSERT(alloc_status == kTfLiteOk);
-
-    input_tensor = interpreter->input(0);
-
-    configASSERT(input_tensor->dims->size == 3);
-    configASSERT(input_tensor->dims->data[1] == INFERENCE_WINDOW_SAMPLES);
-    configASSERT(input_tensor->dims->data[2] == FEATURE_COUNT);
-
-    ESP_LOGI(TAG, "TFLM ready: input [%d x %d]", INFERENCE_WINDOW_SAMPLES, FEATURE_COUNT);
-}
-
-// ---------------------------------------------------------
-// Decode model output → GestureType
-// ---------------------------------------------------------
-static GestureType decode_output(float *out_confidence)
-{
-    TfLiteTensor *out = interpreter->output(0);
-    int num_classes = out->dims->data[out->dims->size - 1];
-
-    int best = 0;
-    float best_val = out->data.f[0];
-
-    for (int i = 1; i < num_classes; i++)
+    if (interpreter->AllocateTensors() != kTfLiteOk)
     {
-        float v = out->data.f[i];
-        if (v > best_val)
-        {
-            best_val = v;
-            best = i;
-        }
+        ESP_LOGE(TAG, "AllocateTensors() failed (arena=%d bytes)", kTensorArenaSize);
+        return false;
     }
 
-    *out_confidence = best_val;
-
-    // Apply confidence threshold
-    if (best_val < CONFIDENCE_THRESHOLD)
+    input_tensor = interpreter->input(0);
+    if (!validate_input_shape(input_tensor))
     {
+        ESP_LOGE(TAG, "Input tensor shape mismatch! Expected [1, %d, 1, %d] or [1, %d, %d]",
+                 INFERENCE_WINDOW_SAMPLES, GESTURE_FEATURE_CHANNELS,
+                 INFERENCE_WINDOW_SAMPLES, GESTURE_FEATURE_CHANNELS);
+        return false;
+    }
+
+    if (input_tensor->type != kTfLiteFloat32 && input_tensor->type != kTfLiteInt8)
+    {
+        ESP_LOGE(TAG, "Unsupported input tensor type: %d (expected float32 or int8)",
+                 input_tensor->type);
+        return false;
+    }
+
+    ESP_LOGI(TAG, "TFLM ready: input [%d pts x %d ch], type=%s, arena_used=%u/%d bytes",
+             INFERENCE_WINDOW_SAMPLES,
+             GESTURE_FEATURE_CHANNELS,
+             (input_tensor->type == kTfLiteInt8) ? "int8" : "float32",
+             (unsigned)interpreter->arena_used_bytes(),
+             kTensorArenaSize);
+    return true;
+}
+
+// =========================================================================
+// Quantization & Tensor Population
+// =========================================================================
+static inline int8_t quantize_f32_to_i8(float val, float inv_scale, int32_t zero_point)
+{
+    int32_t q = (int32_t)lrintf(val * inv_scale) + zero_point;
+    if (q < -128) q = -128;
+    if (q > 127)  q = 127;
+    return (int8_t)q;
+}
+
+static bool populate_input_tensor(const GestureWindow *win)
+{
+    if (!input_tensor || !win)
+        return false;
+
+    if (input_tensor->type == kTfLiteFloat32)
+    {
+        float *dst = input_tensor->data.f;
+        for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+        {
+            const int base = i * GESTURE_FEATURE_CHANNELS;
+            dst[base + 0] = win->samples[i].x_norm;
+            dst[base + 1] = win->samples[i].z_norm;
+            dst[base + 2] = win->samples[i].dx;
+            dst[base + 3] = win->samples[i].dz;
+        }
+        return true;
+    }
+    else if (input_tensor->type == kTfLiteInt8)
+    {
+        const float scale = input_tensor->params.scale;
+        if (scale <= 0.0f)
+            return false;
+        const float inv_scale = 1.0f / scale;
+        const int32_t zp = input_tensor->params.zero_point;
+
+        int8_t *dst = input_tensor->data.int8;
+        for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+        {
+            const int base = i * GESTURE_FEATURE_CHANNELS;
+            dst[base + 0] = quantize_f32_to_i8(win->samples[i].x_norm, inv_scale, zp);
+            dst[base + 1] = quantize_f32_to_i8(win->samples[i].z_norm, inv_scale, zp);
+            dst[base + 2] = quantize_f32_to_i8(win->samples[i].dx, inv_scale, zp);
+            dst[base + 3] = quantize_f32_to_i8(win->samples[i].dz, inv_scale, zp);
+        }
+        return true;
+    }
+
+    return false;
+}
+
+// =========================================================================
+// Output Decoding with Top-1 / Top-2 Margin Rejection
+// =========================================================================
+static GestureType decode_output(float *out_top1, float *out_margin, int *out_raw_best)
+{
+    TfLiteTensor *out = interpreter->output(0);
+    if (!out || !out->dims || out->dims->size < 1)
+    {
+        *out_top1 = 0.0f;
+        *out_margin = 0.0f;
+        *out_raw_best = 0;
         return GESTURE_NONE;
     }
 
-    return (GestureType)best;
+    int num_classes = out->dims->data[out->dims->size - 1];
+    if (num_classes <= 1)
+    {
+        *out_top1 = 0.0f;
+        *out_margin = 0.0f;
+        *out_raw_best = 0;
+        return GESTURE_NONE;
+    }
+
+    int best_idx = 0;
+    float top1 = -INFINITY;
+    float top2 = -INFINITY;
+
+    for (int i = 0; i < num_classes; i++)
+    {
+        float v = 0.0f;
+        if (out->type == kTfLiteFloat32)
+        {
+            v = out->data.f[i];
+        }
+        else if (out->type == kTfLiteInt8)
+        {
+            v = ((float)out->data.int8[i] - (float)out->params.zero_point) * out->params.scale;
+        }
+
+        if (v > top1)
+        {
+            top2 = top1;
+            top1 = v;
+            best_idx = i;
+        }
+        else if (v > top2)
+        {
+            top2 = v;
+        }
+    }
+
+    float margin = (isfinite(top2)) ? (top1 - top2) : top1;
+    *out_top1 = top1;
+    *out_margin = margin;
+    *out_raw_best = best_idx;
+
+    if (best_idx <= (int)GESTURE_NONE || best_idx >= (int)GESTURE_COUNT)
+        return GESTURE_NONE;
+
+    if (top1 < CONFIDENCE_THRESHOLD || margin < MARGIN_THRESHOLD)
+        return GESTURE_NONE;
+
+    return (GestureType)best_idx;
 }
 
-// ---------------------------------------------------------
-// Main inference task
-// ---------------------------------------------------------
+// =========================================================================
+// Main Inference Task
+// =========================================================================
 static void inference_task(void *arg)
 {
-    GestureSample gesture[INFERENCE_WINDOW_SAMPLES];
-    int count = 0;
-
     ESP_LOGI(TAG, "Entering inference_task");
 
-    tflm_init();
+    if (!tflm_init())
+    {
+        ESP_LOGE(TAG, "TFLM initialization failed; inference_task stopping");
+        vTaskDelete(NULL);
+        return;
+    }
 
+    GestureWindow *win = NULL;
     for (;;)
     {
-        // Wait for start of gesture marker indicating a new segmented gesture
-        if (xQueueReceive(g_fusion_queue, &gesture[0], portMAX_DELAY) != pdTRUE)
+        if (xQueueReceive(g_fusion_queue, &win, portMAX_DELAY) != pdTRUE || win == NULL)
             continue;
-        count = 0;
 
-        // Now collect the gesture
-        while (count < INFERENCE_WINDOW_SAMPLES)
-        {
-            if (xQueueReceive(g_fusion_queue, &gesture[count], 0) != pdTRUE)
-                break;
-            count++;
-        }
+        int64_t t_start = esp_timer_get_time();
+        bool populated = populate_input_tensor(win);
+        int64_t capture_ts = win->timestamp_us;
 
-        if (count < 32)
+        // Release ping-pong slot back to gesture_task immediately after copying into tensor
+        gesture_window_release(win);
+        win = NULL;
+
+        if (!populated)
         {
-            ESP_LOGW(TAG, "Gesture too small (%d samples), ignored", count);
+            ESP_LOGW(TAG, "Failed to populate input tensor");
             continue;
         }
 
-        // Run inference
         if (interpreter->Invoke() != kTfLiteOk)
         {
-            ESP_LOGW(TAG, "Invoke failed");
+            ESP_LOGW(TAG, "TFLM Invoke() failed");
             continue;
         }
 
-        float confidence = 0.0f;
-        GestureType g = decode_output(&confidence);
+        int64_t infer_us = esp_timer_get_time() - t_start;
+        float top1 = 0.0f;
+        float margin = 0.0f;
+        int raw_best = 0;
+        GestureType g = decode_output(&top1, &margin, &raw_best);
 
         if (g != GESTURE_NONE)
         {
-            GestureEvent ev = {
-//                .timestamp_us = gesture[0].timestamp_us,
-                .gesture = g};
-            xQueueSend(g_gesture_queue, &ev, 0);
+            GestureEvent ev = {};
+            ev.timestamp_us = capture_ts;
+            ev.gesture = g;
+            ev.confidence = top1;
+            ev.margin = margin;
 
-            ESP_LOGI(TAG, "Gesture recognized: %d (conf=%.2f)", g, confidence);
+            if (xQueueSend(g_gesture_queue, &ev, pdMS_TO_TICKS(50)) == pdTRUE)
+            {
+                ESP_LOGI(TAG, "Spell recognized: %s (conf=%.3f, margin=%.3f, infer=%.2f ms)",
+                         gesture_type_to_string(g), top1, margin, infer_us / 1000.0f);
+            }
+            else
+            {
+                ESP_LOGW(TAG, "g_gesture_queue full; dropped '%s'", gesture_type_to_string(g));
+            }
         }
         else
         {
-            ESP_LOGI(TAG, "Gesture rejected (conf=%.2f)", confidence);
+            ESP_LOGI(TAG, "Rejected (raw_class=%s, conf=%.3f, margin=%.3f, infer=%.2f ms)",
+                     gesture_type_to_string((GestureType)raw_best), top1, margin, infer_us / 1000.0f);
+            led_status_flash(WAND_LED_SPELL_REJECT, 450);
         }
     }
 }

@@ -4,34 +4,34 @@ cards:
     title: Magic Wand
     show_header_toggle: false
     entities:
-      - entity: sensor.wand_last_gesture
-        name: Last Gesture
-        icon: mdi:gesture-double-tap
-      - entity: sensor.wand_battery
+      - entity: event.magic_wand_spell
+        name: Last Spell
+        icon: mdi:auto-fix
+      - entity: sensor.magic_wand_battery
         name: Battery Level
         icon: mdi:battery
-      - entity: sensor.wand_rssi
+      - entity: sensor.magic_wand_wifi_rssi
         name: WiFi Signal
         icon: mdi:wifi
 
-  - type: history-graph
-    title: Gesture History
+  - type: logbook
+    title: Spell History
     hours_to_show: 6
     entities:
-      - entity: sensor.wand_last_gesture
+      - event.magic_wand_spell
 
   - type: gauge
-    entity: sensor.wand_battery
+    entity: sensor.magic_wand_battery
     name: Battery
     min: 0
     max: 100
     severity:
       green: 50
       yellow: 25
-      red: 10
+      red: 15
 
   - type: gauge
-    entity: sensor.wand_rssi
+    entity: sensor.magic_wand_wifi_rssi
     name: WiFi RSSI
     min: -100
     max: -30

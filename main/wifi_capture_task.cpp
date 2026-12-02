@@ -1,269 +1,154 @@
-#define LOG_LOCAL_LEVEL ESP_LOG_WARN
+#define LOG_LOCAL_LEVEL ESP_LOG_INFO
+
 #include "wifi_capture_task.h"
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
-#include "freertos/event_groups.h"
-#include "esp_wifi.h"
-#include "esp_event.h"
-#include "esp_log.h"
-#include "nvs_flash.h"
+#include "wifi_mgr.h"
+#include "led_status.h"
 #include "queues.h"
 #include "data_types.h"
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "esp_log.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include <string.h>
+#include <stdio.h>
+#include <errno.h>
 #include <inttypes.h>
-#include "wifi_info.h"
 
-// WiFi Event Group bits
-#define WIFI_CONNECTED_BIT BIT0
-#define WIFI_FAIL_BIT BIT1
-
-// Task Configuration
 static const char *TAG = "wifi_capture_task";
-#define CAPTURE_TASK_CORE 1
+
+// Pin networking to Core 0 so Core 1 remains dedicated to real-time IMU capture
+#define CAPTURE_TASK_CORE     0
 #define CAPTURE_TASK_PRIORITY 4
-#define CAPTURE_TASK_STACK (8 * 1024) // Larger stack for WiFi operations
+#define CAPTURE_TASK_STACK    (6 * 1024)
 
-// Global state
-static EventGroupHandle_t s_wifi_event_group = NULL;
-static int s_retry_num = 0;
-static int s_socket_fd = -1;
-static const int MAXIMUM_RETRY = 5;
+// Entire 64-row 4-channel CSV + metadata header fits easily in ~3.5 KB
+#define TX_BUF_SIZE           4096
+static char s_tx_buf[TX_BUF_SIZE];
 
-// Buffer for sending data
-#define SEND_BUFFER_SIZE 512
-
-static void wifi_event_handler(void *arg, esp_event_base_t event_base, int32_t event_id, void *event_data)
+static int connect_to_server(const char *host, uint16_t port)
 {
-    if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_START)
-    {
-        esp_wifi_connect();
-    }
-    else if (event_base == WIFI_EVENT && event_id == WIFI_EVENT_STA_DISCONNECTED)
-    {
-        if (s_retry_num < MAXIMUM_RETRY)
-        {
-            esp_wifi_connect();
-            s_retry_num++;
-            ESP_LOGI(TAG, "retry to connect to the AP");
-        }
-        else
-        {
-            xEventGroupSetBits(s_wifi_event_group, WIFI_FAIL_BIT);
-        }
-        ESP_LOGI(TAG, "connect to the AP fail");
-    }
-    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
-    {
-        ip_event_got_ip_t *event = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "got ip:" IPSTR, IP2STR(&event->ip_info.ip));
-        s_retry_num = 0;
-        xEventGroupSetBits(s_wifi_event_group, WIFI_CONNECTED_BIT);
-    }
-}
-
-static void wifi_init_sta(void)
-{
-    ESP_LOGI(TAG, "WiFi init sta called");
-
-    // Initialize NVS as the WiFi stack uses it to store data
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
-    {
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
-
-    s_wifi_event_group = xEventGroupCreate();
-
-    ESP_ERROR_CHECK(esp_netif_init());
-
-    ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
-
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    esp_event_handler_instance_t instance_any_id;
-    esp_event_handler_instance_t instance_got_ip;
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
-                                                        ESP_EVENT_ANY_ID,
-                                                        &wifi_event_handler,
-                                                        NULL,
-                                                        &instance_any_id));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT,
-                                                        IP_EVENT_STA_GOT_IP,
-                                                        &wifi_event_handler,
-                                                        NULL,
-                                                        &instance_got_ip));
-
-    wifi_config_t wifi_config = {
-        .sta = {
-            .ssid = WIFI_SSID,
-            .password = WIFI_PASSWORD,
-        },
-    };
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-    ESP_ERROR_CHECK(esp_wifi_start());
-
-    ESP_LOGI(TAG, "wifi_init_sta finished.");
-}
-
-static int connect_to_server(void)
-{
-    ESP_LOGI(TAG, "Connecting to server %s:%d", SERVER_HOST, SERVER_PORT);
+    ESP_LOGI(TAG, "Connecting to capture server %s:%u", host, (unsigned)port);
 
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock < 0)
     {
-        ESP_LOGE(TAG, "Unable to create socket: errno %d", errno);
+        ESP_LOGE(TAG, "socket() failed: errno %d", errno);
         return -1;
     }
 
-    struct sockaddr_in server_addr = {
-        .sin_family = AF_INET,
-        .sin_port = htons(SERVER_PORT),
-        .sin_addr = {
-            .s_addr = inet_addr(SERVER_HOST),
-        },
-    };
+    struct timeval tv = {.tv_sec = 3, .tv_usec = 0};
+    setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+    setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
-    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) != 0)
+    struct sockaddr_in server_addr = {};
+    server_addr.sin_family = AF_INET;
+    server_addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, host, &server_addr.sin_addr) != 1)
     {
-        ESP_LOGE(TAG, "Socket connect failed: errno %d", errno);
+        ESP_LOGE(TAG, "Invalid capture server IPv4 address: %s", host);
         close(sock);
         return -1;
     }
 
-    ESP_LOGI(TAG, "Successfully connected to server");
+    if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) != 0)
+    {
+        ESP_LOGE(TAG, "connect(%s:%u) failed: errno %d", host, (unsigned)port, errno);
+        close(sock);
+        return -1;
+    }
 
     return sock;
 }
 
-static void send_gesture_data(int sock, const GestureSample *g)
+static bool send_all(int sock, const char *data, size_t len)
 {
-    static char send_buffer[SEND_BUFFER_SIZE];
+    size_t sent_total = 0;
+    while (sent_total < len)
+    {
+        int n = send(sock, data + sent_total, len - sent_total, 0);
+        if (n <= 0)
+        {
+            ESP_LOGE(TAG, "send() failed at %u/%u bytes (errno %d)",
+                     (unsigned)sent_total, (unsigned)len, errno);
+            return false;
+        }
+        sent_total += (size_t)n;
+    }
+    return true;
+}
 
+static bool transmit_window(const GestureWindow *win, const char *host, uint16_t port)
+{
+    if (!wifi_mgr_is_connected())
+    {
+        ESP_LOGW(TAG, "Wi-Fi not connected; dropping capture window");
+        return false;
+    }
+
+    int off = snprintf(s_tx_buf, TX_BUF_SIZE,
+                       "# duration_ms=%" PRIu32 ",total_arc_rad=%.4f,rms_scale_rad=%.4f\n"
+                       "idx,x_norm,z_norm,dx,dz\n",
+                       win->duration_ms, win->total_arc_rad, win->rms_scale_rad);
+    if (off < 0 || off >= TX_BUF_SIZE)
+        return false;
+
+    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+    {
+        const GestureSample &g = win->samples[i];
+        int n = snprintf(s_tx_buf + off, TX_BUF_SIZE - off,
+                         "%d,%.5f,%.5f,%.5f,%.5f\n",
+                         i, g.x_norm, g.z_norm, g.dx, g.dz);
+        if (n < 0 || (off + n) >= TX_BUF_SIZE)
+        {
+            ESP_LOGE(TAG, "TX buffer overflow formatting sample %d", i);
+            return false;
+        }
+        off += n;
+    }
+
+    int sock = connect_to_server(host, port);
     if (sock < 0)
-        return;
+        return false;
 
-    int len = snprintf(send_buffer, SEND_BUFFER_SIZE,
-                       "%" PRIu32 ",%f,%f,%f,%f,%f,%f,%f,%f,%f,%f\n",
-                       g->timestamp_ms,
-                       g->ax, g->ay, g->az,
-                       g->gx, g->gy, g->gz,
-                       g->qw, g->qx, g->qy, g->qz);
-
-    if (len > 0 && len < SEND_BUFFER_SIZE)
-    {
-        int bytes_sent = send(sock, send_buffer, len, 0);
-        if (bytes_sent < 0)
-        {
-            ESP_LOGE(TAG, "Failed to send data: errno %d, attempted %d bytes", errno, len);
-            // Connection lost, will reconnect
-            close(sock);
-            s_socket_fd = -1;
-        }
-        else if (bytes_sent != len)
-        {
-            ESP_LOGW(TAG, "Partial send: sent %d of %d bytes", bytes_sent, len);
-        }
-    }
-    else
-    {
-        ESP_LOGE(TAG, "Failed to format gesture data (len=%d)", len);
-    }
+    bool ok = send_all(sock, s_tx_buf, (size_t)off);
+    close(sock);
+    return ok;
 }
 
 static void wifi_capture_task(void *arg)
 {
-    GestureSample g;
+    char server_host[64] = {0};
+    uint16_t server_port = 5000;
+    wifi_mgr_get_capture_server(server_host, sizeof(server_host), &server_port);
 
-    ESP_LOGI(TAG, "Entering wifi_capture_task");
+    ESP_LOGI(TAG, "Entering wifi_capture_task (target=%s:%u); waiting for Wi-Fi...",
+             server_host, (unsigned)server_port);
 
-    // Wait for WiFi connection
-    ESP_LOGI(TAG, "Waiting for WiFi connection...");
-    EventBits_t bits = xEventGroupWaitBits(s_wifi_event_group,
-                                           WIFI_CONNECTED_BIT | WIFI_FAIL_BIT,
-                                           pdFALSE,
-                                           pdFALSE,
-                                           portMAX_DELAY);
-
-    if (bits & WIFI_FAIL_BIT)
+    while (!wifi_mgr_wait_connected(pdMS_TO_TICKS(5000)))
     {
-        ESP_LOGE(TAG, "Failed to connect to WiFi");
-        vTaskDelete(NULL);
-        return;
+        ESP_LOGI(TAG, "Waiting for Wi-Fi connection...");
     }
+    ESP_LOGI(TAG, "Wi-Fi ready; listening on g_fusion_queue for normalized 2D spells");
 
-    ESP_LOGI(TAG, "WiFi connected");
-
-    // Main loop: receive data from queue and send over socket
-    int sample_count = 0;
+    GestureWindow *win = NULL;
     for (;;)
     {
-        if (xQueueReceive(g_fusion_queue, &g, portMAX_DELAY) == pdTRUE)
+        if (xQueueReceive(g_fusion_queue, &win, portMAX_DELAY) == pdTRUE && win != NULL)
         {
-            if (g.timestamp_ms == 0)
+            bool ok = transmit_window(win, server_host, server_port);
+            gesture_window_release(win);
+
+            if (ok)
             {
-                // New gesture started - connect to server and send header
-                sample_count = 0;
-                ESP_LOGI(TAG, "New gesture capture started");
-
-                // If we still have an old connection, close it
-                if (s_socket_fd >= 0)
-                {
-                    close(s_socket_fd);
-                    s_socket_fd = -1;
-                }
-
-                // Connect for new gesture
-                s_socket_fd = connect_to_server();
-                if (s_socket_fd < 0)
-                {
-                    ESP_LOGE(TAG, "Failed to connect for new gesture");
-                    continue;
-                }
-
-                // Send CSV header
-                const char *header = "timestamp_ms,ax,ay,az,gx,gy,gz,qw,qx,qy,qz\n";
-                if (send(s_socket_fd, header, strlen(header), 0) < 0)
-                {
-                    ESP_LOGE(TAG, "Failed to send header: errno %d", errno);
-                    close(s_socket_fd);
-                    s_socket_fd = -1;
-                    continue;
-                }
+                ESP_LOGI(TAG, "Uploaded 64-pt normalized spell to %s:%u",
+                         server_host, (unsigned)server_port);
+                led_status_flash(WAND_LED_SPELL_OK, 400);
             }
-
-            send_gesture_data(s_socket_fd, &g);
-            sample_count++;
-
-            // After INFERENCE_WINDOW_SAMPLES, close connection to signal gesture complete
-            // This allows server to process without waiting for timeout
-            if (sample_count >= INFERENCE_WINDOW_SAMPLES)
+            else
             {
-                ESP_LOGI(TAG, "Gesture complete: %d samples sent, closing connection", INFERENCE_WINDOW_SAMPLES);
-                if (s_socket_fd >= 0)
-                {
-                    close(s_socket_fd);
-                    s_socket_fd = -1;
-                }
-                sample_count = 0;
-            }
-
-            // Try to reconnect if disconnected
-            if (s_socket_fd < 0 && sample_count > 0)
-            {
-                vTaskDelay(pdMS_TO_TICKS(1000));
-                s_socket_fd = connect_to_server();
-                if (s_socket_fd < 0)
-                {
-                    ESP_LOGE(TAG, "Failed to reconnect, waiting for next gesture");
-                }
+                led_status_flash(WAND_LED_SPELL_REJECT, 500);
             }
         }
     }
@@ -271,10 +156,6 @@ static void wifi_capture_task(void *arg)
 
 void wifi_capture_task_start(void)
 {
-    // Initialize WiFi
-    wifi_init_sta();
-
-    // Create the capture task
     xTaskCreatePinnedToCore(
         wifi_capture_task,
         TAG,

@@ -1,53 +1,44 @@
 #pragma once
 
+#include <stdbool.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
 /* --------------------------------------------------------------------------
  * gesture_task_start()
  *
- * PURPOSE:
- *   The fusion task is the real‑time sensor‑processing engine for the wand.
- *   It ingests raw IMU data, performs orientation and motion fusion, detects
- *   gesture start/stop transitions, integrates motion into a 2D path, and
- *   streams clean, time‑aligned samples into the gesture buffer and once
- *   the gesture is complete, it is normalized and added to the g_fusion_queue
- *   for the ML inference for gesture recognition or for the data capture task
- *   to capture the training data for ML.
+ * Real-time BNO085 acquisition, software-only arming, segmentation, 2D tip
+ * trajectory canonicalization/arc-length resampling, and deep-sleep manager.
  *
- * WHAT THIS TASK DOES:
- *   1. Reads IMU samples at a fixed, high‑rate update interval.
- *      Ensures consistent timing and prevents aliasing or jitter in the
- *      downstream gesture pipeline.
- *
- *   2. Runs sensor fusion (accel + gyro) to produce stable orientation and
- *      motion estimates. This removes drift, reduces noise, and provides
- *      a coherent frame of reference for integration.
- *
- *   3. Performs motion segmentation:
- *        - Detects when the wand transitions from still → moving
- *        - Detects when the wand transitions from moving → still
- *      These transitions define the boundaries of a gesture.
- *
- *   4. Integrates fused motion into a continuous gesture path.
- *      Converts IMU‑space motion into a 2D/3D trajectory suitable for
- *      shape‑based recognition. Handles velocity thresholds, drift
- *      suppression, and integration resets at gesture boundaries.
- *
- *   5. Buffers raw gesture samples until the gesture ends.
- *      The buffer contains timestamped (x, y, z) points representing the
- *      user’s actual motion. This buffer is later passed to
- *      normalize_gesture() for arc‑length resampling.
- *
- * WHY THIS DESIGN IS ESSENTIAL:
- *   - IMU data is noisy, high‑frequency, and orientation‑dependent.
- *   - Gesture recognition requires clean, drift‑controlled, time‑aligned
- *     motion data with well‑defined start/stop boundaries.
- *   - The ML model expects a stable geometric path, not raw accelerometer
- *     noise or inconsistent sample counts.
- *   - By isolating fusion, segmentation, and integration into a dedicated
- *     real‑time task, the system guarantees deterministic behavior and
- *     consistent gesture capture regardless of CPU load or timing jitter.
- *
- * RESULT:
- *   A robust, real‑time motion‑capture pipeline that transforms raw IMU
- *   readings into clean, segmented gesture paths ready for ML inference.
+ * PIPELINE OVERVIEW:
+ *   1. Configures BNO085 at 100 Hz (Game Rotation Vector, Linear Accel,
+ *      Calibrated Gyro) plus Stability Classifier at 20 Hz (~320 rps total).
+ *      Dynamic calibration is kept DISABLED during runtime per CEVA/Hillcrest
+ *      Doc 1000-4044; stationary gyro bias updates automatically at rest.
+ *   2. Gates motion detection with a software-only arming pipeline:
+ *        - SETTLING: after leaving ON_TABLE or waking from deep sleep, requires
+ *          250 ms of handheld stillness so lifting the wand never triggers a spell.
+ *        - Aiming-cone filter: ignores motion when wand pitch is outside
+ *          [-45 deg, +65 deg] from horizontal.
+ *   3. Segments active spells using combined accel+gyro energy hysteresis
+ *      (MIN_GESTURE_MS = 200 ms, stillness stop = 280 ms, zero-lag completion).
+ *   4. Normalizes each capture into a 64-sample, 4-channel (x_norm, z_norm,
+ *      dx, dz) arc-length resampled GestureWindow and passes its pointer
+ *      zero-copy via g_fusion_queue.
+ *   5. Enters ESP32-S3 deep sleep (waking on BNO085 HINTN motion interrupt)
+ *      after sustained ON_TABLE inactivity when deep sleep is enabled.
  * -------------------------------------------------------------------------- */
 void gesture_task_start(void);
+
+// Enable or disable automatic ON_TABLE deep sleep (disabled in training capture mode).
+void gesture_task_set_allow_deep_sleep(bool allow);
+
+// Triggers the one-time CEVA/Hillcrest accel+gyro DCD calibration routine on
+// the next IDLE cycle (persists calibration to BNO085 internal flash).
+void gesture_task_request_calibration(void);
+
+#ifdef __cplusplus
+}
+#endif
