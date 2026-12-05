@@ -1,9 +1,12 @@
+// Wi-Fi manager: the setup portal's web page and captive DNS, the optional
+// static IP, and the public networking API. Settings live in wand_settings. The station connection itself is run by
+// wifi_supervisor.cpp. See wifi_mgr.h and docs/wifi_design.md.
 #include "wifi_mgr.h"
-#include "led_status.h"
+#include "wifi_supervisor.h"
+#include "wand_settings.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/event_groups.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -12,140 +15,60 @@
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "nvs_flash.h"
-#include "nvs.h"
 #include "lwip/ip4_addr.h"
 #include "lwip/sockets.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
-#include <ctype.h>
 
 static const char *TAG = "wifi_mgr";
 
-#define NVS_NAMESPACE                "wand_cfg"
-#define PORTAL_AP_SSID               "MagicWand-Setup"
-#define PORTAL_AP_MAX_CONN           4
-#define INITIAL_CONNECT_MAX_RETRIES  5
-#define MAX_SCAN_RESULTS             20
+#define MAX_SCAN_RESULTS     20
+#define MAX_FORM_BYTES       3072
 
-#define WIFI_CONNECTED_BIT           BIT0
-#define WIFI_PORTAL_BIT              BIT1
-
-// RTC memory survives ESP32-S3 deep sleep for sub-500 ms fast reconnect
-static RTC_DATA_ATTR bool s_rtc_cache_valid = false;
-static RTC_DATA_ATTR uint8_t s_rtc_bssid[6] = {0};
-static RTC_DATA_ATTR uint8_t s_rtc_channel = 0;
-
-static EventGroupHandle_t s_wifi_events = NULL;
 static esp_netif_t *s_sta_netif = NULL;
 static esp_netif_t *s_ap_netif = NULL;
-static esp_timer_handle_t s_reconnect_timer = NULL;
 static httpd_handle_t s_httpd = NULL;
 static TaskHandle_t s_dns_task_hdl = NULL;
 static volatile bool s_dns_running = false;
-static int s_dns_sock = -1;
-
-static int s_retry_count = 0;
-static bool s_has_connected_once = false;
-static bool s_fast_connect_attempted = false;
-static volatile bool s_sleeping = false;
-static volatile bool s_portal_active = false;
 static bool s_initialized = false;
 
-static void start_provisioning_portal(void);
-static void stop_provisioning_portal(void);
-
 // =========================================================================
-// NVS Helpers
+// Optional static IPv4
 // =========================================================================
-static void init_nvs_safe(void)
-{
-    esp_err_t ret = nvs_flash_init();
-    if (ret == ESP_ERR_NVS_NO_FREE_PAGES || ret == ESP_ERR_NVS_NEW_VERSION_FOUND)
-    {
-        ESP_LOGW(TAG, "NVS partition issue (%s), erasing and re-initializing", esp_err_to_name(ret));
-        ESP_ERROR_CHECK(nvs_flash_erase());
-        ret = nvs_flash_init();
-    }
-    ESP_ERROR_CHECK(ret);
-}
-
-static bool nvs_read_str(const char *key, char *buf, size_t len)
-{
-    if (!buf || len == 0)
-        return false;
-    buf[0] = '\0';
-
-    nvs_handle_t h;
-    if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK)
-        return false;
-
-    size_t req = len;
-    esp_err_t err = nvs_get_str(h, key, buf, &req);
-    nvs_close(h);
-    return (err == ESP_OK && req > 1);
-}
-
-static void nvs_write_str_or_erase(nvs_handle_t h, const char *key, const char *val)
-{
-    if (val && val[0] != '\0')
-        nvs_set_str(h, key, val);
-    else
-        nvs_erase_key(h, key);
-}
-
-static bool load_sta_credentials(char *ssid, size_t ssid_len, char *pass, size_t pass_len)
-{
-    if (!nvs_read_str("wifi_ssid", ssid, ssid_len))
-        return false;
-    nvs_read_str("wifi_pass", pass, pass_len);
-    return (ssid[0] != '\0');
-}
-
-// =========================================================================
-// Static IPv4 & RTC AP Cache
-// =========================================================================
-static void cache_current_ap_to_rtc(void)
-{
-    wifi_ap_record_t ap = {};
-    if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK)
-    {
-        memcpy(s_rtc_bssid, ap.bssid, 6);
-        s_rtc_channel = ap.primary;
-        s_rtc_cache_valid = true;
-    }
-}
-
+// DHCP with "restore last IP" (plus a router DHCP reservation) is the default
+// fast path. A static address is an advanced option for networks where even
+// that is too slow; it needs DNS too, or a hostname broker URI would fail.
 static void apply_optional_static_ip(esp_netif_t *netif)
 {
-    if (!netif)
-        return;
+    const wand_settings_t *cfg = wand_settings_get();
+    if (cfg->static_ip[0] == '\0')
+        return; // DHCP (the netif default); wand_settings guarantees all-or-nothing
 
-    char ip_str[20] = {0};
-    char gw_str[20] = {0};
-    char nm_str[20] = {0};
+    esp_netif_ip_info_t ip_info = {};
+    ip4addr_aton(cfg->static_ip, (ip4_addr_t *)&ip_info.ip);
+    ip4addr_aton(cfg->static_gw, (ip4_addr_t *)&ip_info.gw);
+    ip4addr_aton(cfg->static_nm, (ip4_addr_t *)&ip_info.netmask);
 
-    if (!nvs_read_str("static_ip", ip_str, sizeof(ip_str)) ||
-        !nvs_read_str("static_gw", gw_str, sizeof(gw_str)) ||
-        !nvs_read_str("static_nm", nm_str, sizeof(nm_str)))
+    esp_netif_dhcpc_stop(netif);
+    if (esp_netif_set_ip_info(netif, &ip_info) != ESP_OK)
     {
+        ESP_LOGW(TAG, "Could not apply static IP; using DHCP");
         esp_netif_dhcpc_start(netif);
         return;
     }
 
-    esp_netif_ip_info_t ip_info = {};
-    if (ip4addr_aton(ip_str, (ip4_addr_t *)&ip_info.ip) &&
-        ip4addr_aton(gw_str, (ip4_addr_t *)&ip_info.gw) &&
-        ip4addr_aton(nm_str, (ip4_addr_t *)&ip_info.netmask))
-    {
-        esp_netif_dhcpc_stop(netif);
-        ESP_ERROR_CHECK(esp_netif_set_ip_info(netif, &ip_info));
-        ESP_LOGI(TAG, "Configured static IP %s (skips DHCP wake latency)", ip_str);
-    }
+    // DNS: the saved server, or the gateway (most home routers answer DNS).
+    esp_netif_dns_info_t dns = {};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    if (cfg->static_dns[0] == '\0' || !ip4addr_aton(cfg->static_dns, (ip4_addr_t *)&dns.ip.u_addr.ip4))
+        dns.ip.u_addr.ip4 = ip_info.gw;
+    esp_netif_set_dns_info(netif, ESP_NETIF_DNS_MAIN, &dns);
+    ESP_LOGI(TAG, "Using static IP %s", cfg->static_ip);
 }
 
 // =========================================================================
-// URL / JSON Escaping Helpers for Embedded Provisioning Web UI
+// URL / JSON Escaping Helpers for the Setup Page
 // =========================================================================
 static int hex_val(char c)
 {
@@ -250,10 +173,12 @@ static const char *authmode_str(wifi_auth_mode_t mode)
 }
 
 // =========================================================================
-// Minimal Captive-Portal DNS Server (redirects all A queries -> 192.168.4.1)
+// Captive-portal DNS: answers every query with 192.168.4.1 so phones show the
+// setup page automatically after joining the setup network.
 // =========================================================================
 static void dns_portal_task(void *arg)
 {
+    (void)arg;
     int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock < 0)
     {
@@ -262,8 +187,8 @@ static void dns_portal_task(void *arg)
         vTaskDelete(NULL);
         return;
     }
-    s_dns_sock = sock;
 
+    // Short receive timeout so the task notices a stop request promptly.
     struct timeval tv = {.tv_sec = 0, .tv_usec = 500000};
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
@@ -276,7 +201,6 @@ static void dns_portal_task(void *arg)
     {
         ESP_LOGW(TAG, "Captive DNS bind(:53) failed");
         close(sock);
-        s_dns_sock = -1;
         s_dns_task_hdl = NULL;
         vTaskDelete(NULL);
         return;
@@ -288,20 +212,18 @@ static void dns_portal_task(void *arg)
         struct sockaddr_in client = {};
         socklen_t clen = sizeof(client);
         int len = recvfrom(sock, buf, sizeof(buf) - 16, 0, (struct sockaddr *)&client, &clen);
-        if (len < 12)
-            continue;
+        if (len < 12 || (buf[2] & 0x80))
+            continue; // Too short, or a response rather than a query
 
         // Locate end of QNAME + QTYPE(2) + QCLASS(2)
         int idx = 12;
         while (idx < len && buf[idx] != 0)
-        {
             idx += buf[idx] + 1;
-        }
-        idx += 5; // null label + qtype + qclass
+        idx += 5;
         if (idx > len || idx + 16 > (int)sizeof(buf))
             continue;
 
-        // Standard DNS response: QR=1, AA=1, RCODE=0, QDCOUNT=1, ANCOUNT=1
+        // Standard response: QR=1, AA=1, RCODE=0, QDCOUNT=1, ANCOUNT=1
         buf[2] = 0x81;
         buf[3] = 0x80;
         buf[6] = 0x00;
@@ -311,7 +233,6 @@ static void dns_portal_task(void *arg)
         buf[10] = 0x00;
         buf[11] = 0x00;
 
-        // Answer RR pointing to QNAME at offset 12 -> 192.168.4.1
         static const uint8_t ans[16] = {
             0xC0, 0x0C,             // Name pointer to offset 12
             0x00, 0x01,             // Type A
@@ -325,25 +246,29 @@ static void dns_portal_task(void *arg)
     }
 
     close(sock);
-    s_dns_sock = -1;
     s_dns_task_hdl = NULL;
     vTaskDelete(NULL);
 }
 
 // =========================================================================
-// Embedded Provisioning Web UI (HTML + JSON API)
+// Setup Page (HTML + JSON API)
 // =========================================================================
+// Every setting of the wand is editable here (menuconfig only sets defaults).
+// Fields show the value saved on this wand, or are empty with the default as a
+// grey placeholder; clearing a field returns it to the default. Passwords are
+// never sent to the page: blank keeps the saved one.
 static const char PORTAL_HTML[] =
     "<!DOCTYPE html><html><head><meta charset='utf-8'>"
     "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-    "<title>MagicWand Wi-Fi Setup</title>"
+    "<title>MagicWand Setup</title>"
     "<style>"
     "body{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:16px}"
     ".card{max-width:460px;margin:0 auto;background:#1e293b;border-radius:12px;padding:20px;box-shadow:0 8px 24px rgba(0,0,0,.4)}"
     "h1{margin:0 0 6px;font-size:1.35rem;color:#38bdf8}"
-    "p.sub{margin:0 0 16px;font-size:.9rem;color:#94a3b8}"
+    "p.sub{margin:4px 0 10px;font-size:.85rem;color:#94a3b8}"
     "label{display:block;font-size:.85rem;margin:10px 0 4px;color:#cbd5e1}"
-    "input{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:.95rem}"
+    "input,select{width:100%;box-sizing:border-box;padding:10px;border-radius:8px;border:1px solid #334155;background:#0f172a;color:#f8fafc;font-size:.95rem}"
+    "input::placeholder{color:#64748b}"
     "button{cursor:pointer;border:0;border-radius:8px;padding:10px 14px;font-size:.95rem;font-weight:600}"
     ".btn-primary{background:#0284c7;color:#fff;width:100%;margin-top:16px}"
     ".btn-scan{background:#334155;color:#e2e8f0;width:100%;margin-bottom:10px}"
@@ -351,101 +276,127 @@ static const char PORTAL_HTML[] =
     ".net:hover{border-color:#38bdf8}"
     ".meta{font-size:.8rem;color:#94a3b8}"
     "details{margin-top:14px;border-top:1px solid #334155;padding-top:10px}"
-    "summary{cursor:pointer;color:#94a3b8;font-size:.9rem}"
+    "summary{cursor:pointer;color:#cbd5e1;font-size:.95rem;font-weight:600}"
     "#msg{margin-top:12px;padding:10px;border-radius:8px;display:none;font-size:.9rem}"
     ".ok{background:#064e3b;color:#a7f3d0}.err{background:#7f1d1d;color:#fecaca}"
     "</style></head><body><div class='card'>"
     "<h1>MagicWand Setup</h1>"
-    "<p class='sub'>Select a 2.4 GHz Wi-Fi network to connect your wand.</p>"
+    "<p class='sub'>Empty fields use the default shown in grey. Saving restarts the wand.</p>"
     "<button type='button' class='btn-scan' id='scanBtn' onclick='scan()'>Scan Wi-Fi Networks</button>"
     "<div id='nets'></div>"
     "<form id='cfgForm' method='POST' action='/save'>"
-    "<label>Wi-Fi SSID</label><input id='ssid' name='ssid' maxlength='32' required placeholder='Network name'>"
-    "<label>Wi-Fi Password</label><input id='pass' name='pass' type='password' maxlength='64' placeholder='Leave blank for open network'>"
-    "<details><summary>Home Assistant MQTT, Capture Server &amp; Static IP (Optional)</summary>"
-    "<label>MQTT Broker URI</label><input id='mqtt_uri' name='mqtt_uri' value='mqtt://192.168.2.145:1883' placeholder='mqtt://192.168.2.145:1883'>"
-    "<label>MQTT Username</label><input id='mqtt_user' name='mqtt_user' placeholder='Optional'>"
-    "<label>MQTT Password</label><input id='mqtt_pass' name='mqtt_pass' type='password' placeholder='Optional'>"
-    "<label>Training Capture Server IP</label><input id='cap_host' name='cap_host' value='192.168.1.198' placeholder='192.168.1.198'>"
-    "<label>Training Capture Port</label><input id='cap_port' name='cap_port' type='number' value='5000' placeholder='5000'>"
-    "<label>Static IPv4 (fast wake)</label><input id='static_ip' name='static_ip' value='192.168.2.71' placeholder='Optional e.g. 192.168.2.71'>"
-    "<label>Static Gateway</label><input id='static_gw' name='static_gw' value='192.168.2.1' placeholder='Optional e.g. 192.168.2.1'>"
-    "<label>Static Netmask</label><input id='static_nm' name='static_nm' value='255.255.255.0' placeholder='Optional e.g. 255.255.255.0'>"
+    "<label>Wi-Fi network (2.4 GHz)</label><input name='wifi_ssid' maxlength='32'>"
+    "<label>Wi-Fi password</label><input name='wifi_pass' type='password' maxlength='63'>"
+    "<p class='sub'>Blank keeps the saved password. With a new network name, blank means an open network.</p>"
+    "<label>Hostname (shown in your router's device list)</label><input name='hostname' maxlength='32'>"
+
+    "<details><summary>Home Assistant (MQTT)</summary>"
+    "<label>Device name</label><input name='dev_name' maxlength='32'>"
+    "<label>Device ID (a-z, 0-9, _ and -; unique per wand)</label><input name='dev_id' maxlength='32'>"
+    "<label>MQTT broker URI</label><input name='mqtt_uri' maxlength='127'>"
+    "<label>MQTT username</label><input name='mqtt_user' maxlength='63'>"
+    "<label>MQTT password</label><input name='mqtt_pass' type='password' maxlength='63'>"
     "</details>"
-    "<button type='submit' class='btn-primary'>Save &amp; Connect</button>"
+
+    "<details><summary>Setup portal</summary>"
+    "<label>Portal password (8-63 characters)</label><input name='portal_pass' type='password' maxlength='63'>"
+    "<p class='sub'>Use the new password to join MagicWand-Setup next time.</p>"
+    "<label>Close after idle (minutes)</label><input name='portal_to' type='number'>"
+    "</details>"
+
+    "<details><summary>Advanced Wi-Fi</summary>"
+    "<p class='sub'>Static IP: leave empty for DHCP (recommended, with a DHCP reservation on your router).</p>"
+    "<label>Static IPv4</label><input name='static_ip'>"
+    "<label>Gateway</label><input name='static_gw'>"
+    "<label>Netmask</label><input name='static_nm'>"
+    "<label>DNS (gateway if empty)</label><input name='static_dns'>"
+    "<label>Roam when signal below (dBm)</label><input name='roam_rssi' type='number'>"
+    "<label>Roam only to an AP this much stronger (dB)</label><input name='roam_hyst' type='number'>"
+    "<label>DHCP timeout (s)</label><input name='ip_to' type='number'>"
+    "<label>Maximum retry delay (s)</label><input name='backoff' type='number'>"
+    "<label>Reboot as last repair step</label><select name='allow_rbt'><option value=''></option><option value='1'>On</option><option value='0'>Off</option></select>"
+    "</details>"
+
+    "<details><summary>Wand</summary>"
+    "<label>Prompt for IMU calibration until done</label><select name='cal_prompt'><option value=''></option><option value='1'>On</option><option value='0'>Off</option></select>"
+    "<label>Training capture server</label><input name='cap_host' maxlength='63'>"
+    "<label>Training capture port</label><input name='cap_port' type='number'>"
+    "</details>"
+
+    "<button type='submit' class='btn-primary'>Save &amp; Restart</button>"
     "</form><div id='msg'></div></div>"
     "<script>"
     "function esc(s){return s.replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}"
+    "const F=document.getElementById('cfgForm');"
     "async function loadCfg(){try{const r=await fetch('/config');const c=await r.json();"
-    "['ssid','mqtt_uri','mqtt_user','cap_host','cap_port','static_ip','static_gw','static_nm'].forEach(k=>{if(c[k])document.getElementById(k).value=c[k];});}catch(e){}}"
+    "for(const k in c){const el=F.elements[k];if(!el)continue;const f=c[k];"
+    "if('set' in f){el.placeholder=f.set?'Saved (leave blank to keep)':'Not set';continue;}"
+    "if(el.tagName==='SELECT'){el.options[0].text='Default ('+(f.d==='1'?'on':'off')+')';el.value=f.v;continue;}"
+    "el.value=f.v;el.placeholder=f.d?'Default: '+f.d:'';"
+    "if('min' in f){el.min=f.min;el.max=f.max;}}}catch(e){}}"
     "async function scan(){const b=document.getElementById('scanBtn'),d=document.getElementById('nets');"
     "b.disabled=true;b.textContent='Scanning...';d.innerHTML='';"
     "try{const r=await fetch('/scan');const list=await r.json();"
     "if(!list.length){d.innerHTML='<p class=sub>No 2.4 GHz networks found.</p>';}else{"
     "list.forEach(n=>{const el=document.createElement('div');el.className='net';"
     "el.innerHTML='<span>'+esc(n.ssid)+'</span><span class=meta>'+n.rssi+' dBm &middot; '+esc(n.auth)+'</span>';"
-    "el.onclick=()=>{document.getElementById('ssid').value=n.ssid;document.getElementById('pass').focus();};"
+    "el.onclick=()=>{F.elements.wifi_ssid.value=n.ssid;F.elements.wifi_pass.focus();};"
     "d.appendChild(el);});}}catch(e){d.innerHTML='<p class=sub>Scan failed. Try again.</p>';}"
     "b.disabled=false;b.textContent='Rescan Wi-Fi Networks';}"
-    "document.getElementById('cfgForm').onsubmit=async e=>{e.preventDefault();const m=document.getElementById('msg');"
-    "m.style.display='block';m.className='ok';m.textContent='Saving and connecting...';"
-    "const body=new URLSearchParams(new FormData(e.target)).toString();"
+    "F.onsubmit=async e=>{e.preventDefault();const m=document.getElementById('msg');"
+    "m.style.display='block';m.className='ok';m.textContent='Saving...';"
+    "const body=new URLSearchParams(new FormData(F)).toString();"
     "try{const r=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});"
-    "const t=await r.text();m.className=r.ok?'ok':'err';m.textContent=t;}catch(err){m.className='ok';m.textContent='Saved! Wand is rebooting to connect...';}};"
+    "const t=await r.text();m.className=r.ok?'ok':'err';m.textContent=t;}catch(err){m.className='ok';m.textContent='Saved! The wand is restarting...';}};"
     "loadCfg();scan();"
     "</script></body></html>";
 
 static esp_err_t http_root_handler(httpd_req_t *req)
 {
+    wifi_supervisor_portal_activity();
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
     return httpd_resp_send(req, PORTAL_HTML, HTTPD_RESP_USE_STRLEN);
 }
 
+// Current settings for the form (passwords are never sent back).
 static esp_err_t http_config_handler(httpd_req_t *req)
 {
-    char ssid[36] = {0}, mqtt_uri[128] = {0}, mqtt_user[64] = {0};
-    char cap_host[64] = {0}, sip[20] = {0}, sgw[20] = {0}, snm[20] = {0};
-    uint16_t cap_port = 5000;
-
-    nvs_read_str("wifi_ssid", ssid, sizeof(ssid));
-    wifi_mgr_get_mqtt_uri(mqtt_uri, sizeof(mqtt_uri));
-    nvs_read_str("mqtt_user", mqtt_user, sizeof(mqtt_user));
-    wifi_mgr_get_capture_server(cap_host, sizeof(cap_host), &cap_port);
-    nvs_read_str("static_ip", sip, sizeof(sip));
-    nvs_read_str("static_gw", sgw, sizeof(sgw));
-    nvs_read_str("static_nm", snm, sizeof(snm));
-
-    char e_ssid[72], e_mqtt[256], e_user[128], e_host[128];
-    json_escape(ssid, e_ssid, sizeof(e_ssid));
-    json_escape(mqtt_uri, e_mqtt, sizeof(e_mqtt));
-    json_escape(mqtt_user, e_user, sizeof(e_user));
-    json_escape(cap_host, e_host, sizeof(e_host));
-
-    char *resp = (char *)malloc(1024);
+    wifi_supervisor_portal_activity();
+    const size_t cap = 4096;
+    char *resp = (char *)malloc(cap);
     if (!resp)
         return httpd_resp_send_500(req);
-
-    snprintf(resp, 1024,
-             "{\"ssid\":\"%s\",\"mqtt_uri\":\"%s\",\"mqtt_user\":\"%s\","
-             "\"cap_host\":\"%s\",\"cap_port\":%u,"
-             "\"static_ip\":\"%s\",\"static_gw\":\"%s\",\"static_nm\":\"%s\"}",
-             e_ssid, e_mqtt, e_user, e_host, (unsigned)cap_port, sip, sgw, snm);
-
+    size_t n = wand_settings_form_json(resp, cap);
+    if (n == 0)
+    {
+        free(resp);
+        return httpd_resp_send_500(req);
+    }
     httpd_resp_set_type(req, "application/json");
-    esp_err_t err = httpd_resp_send(req, resp, HTTPD_RESP_USE_STRLEN);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    esp_err_t err = httpd_resp_send(req, resp, (ssize_t)n);
     free(resp);
     return err;
 }
 
+// Nearby networks for the picker. Scans without dropping the wand's current
+// connection (the portal may have been opened from Home Assistant while online).
 static esp_err_t http_scan_handler(httpd_req_t *req)
 {
+    wifi_supervisor_portal_activity();
     wifi_scan_config_t scan_cfg = {};
     scan_cfg.show_hidden = false;
     scan_cfg.scan_type = WIFI_SCAN_TYPE_ACTIVE;
 
-    esp_wifi_disconnect();
-    esp_err_t err = esp_wifi_scan_start(&scan_cfg, true);
+    // The station may be mid-attempt; the driver refuses scans then, so retry briefly.
+    esp_err_t err = ESP_FAIL;
+    for (int i = 0; i < 4 && err != ESP_OK; i++)
+    {
+        err = esp_wifi_scan_start(&scan_cfg, true);
+        if (err != ESP_OK)
+            vTaskDelay(pdMS_TO_TICKS(750));
+    }
     if (err != ESP_OK)
     {
         ESP_LOGW(TAG, "Wi-Fi scan failed: %s", esp_err_to_name(err));
@@ -478,7 +429,7 @@ static esp_err_t http_scan_handler(httpd_req_t *req)
         if (ssid_raw[0] == '\0')
             continue;
 
-        // Deduplicate same SSID (keep strongest RSSI, as ESP-IDF sorts descending by RSSI)
+        // One row per network name (records are sorted strongest first)
         bool dup = false;
         for (uint16_t j = 0; j < i; j++)
         {
@@ -515,12 +466,21 @@ static esp_err_t http_scan_handler(httpd_req_t *req)
 
 static void delayed_restart_cb(void *arg)
 {
+    (void)arg;
     esp_restart();
 }
 
+static bool form_lookup(const char *key, char *out, size_t out_len, void *ctx)
+{
+    return form_get_field((const char *)ctx, key, out, out_len);
+}
+
+// Validates and saves the form, then reboots so every module starts cleanly on
+// the new settings (they are read once at boot).
 static esp_err_t http_save_handler(httpd_req_t *req)
 {
-    if (req->content_len <= 0 || req->content_len > 1024)
+    wifi_supervisor_portal_activity();
+    if (req->content_len <= 0 || req->content_len > MAX_FORM_BYTES)
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid form size");
         return ESP_OK;
@@ -543,123 +503,52 @@ static esp_err_t http_save_handler(httpd_req_t *req)
     }
     body[total] = '\0';
 
-    char ssid[36] = {0}, pass[68] = {0};
-    char mqtt_uri[128] = {0}, mqtt_user[64] = {0}, mqtt_pass[64] = {0};
-    char cap_host[64] = {0}, cap_port_str[12] = {0};
-    char sip[20] = {0}, sgw[20] = {0}, snm[20] = {0};
-
-    form_get_field(body, "ssid", ssid, sizeof(ssid));
-    form_get_field(body, "pass", pass, sizeof(pass));
-    form_get_field(body, "mqtt_uri", mqtt_uri, sizeof(mqtt_uri));
-    form_get_field(body, "mqtt_user", mqtt_user, sizeof(mqtt_user));
-    form_get_field(body, "mqtt_pass", mqtt_pass, sizeof(mqtt_pass));
-    form_get_field(body, "cap_host", cap_host, sizeof(cap_host));
-    form_get_field(body, "cap_port", cap_port_str, sizeof(cap_port_str));
-    form_get_field(body, "static_ip", sip, sizeof(sip));
-    form_get_field(body, "static_gw", sgw, sizeof(sgw));
-    form_get_field(body, "static_nm", snm, sizeof(snm));
+    char err_msg[160];
+    bool network_changed = false;
+    esp_err_t err = wand_settings_save_form(form_lookup, body, err_msg, sizeof(err_msg), &network_changed);
     free(body);
 
-    if (ssid[0] == '\0')
-    {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "SSID is required");
-        return ESP_OK;
-    }
-
-    nvs_handle_t h;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h);
     if (err != ESP_OK)
     {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Failed to open NVS");
+        httpd_resp_send_err(req, err == ESP_ERR_INVALID_ARG ? HTTPD_400_BAD_REQUEST : HTTPD_500_INTERNAL_SERVER_ERROR,
+                            err_msg[0] ? err_msg : "Saving settings failed");
         return ESP_OK;
     }
 
-    nvs_set_str(h, "wifi_ssid", ssid);
-    nvs_set_str(h, "wifi_pass", pass);
-    nvs_write_str_or_erase(h, "mqtt_uri", mqtt_uri);
-    nvs_write_str_or_erase(h, "mqtt_user", mqtt_user);
-    if (mqtt_pass[0] != '\0')
-        nvs_set_str(h, "mqtt_pass", mqtt_pass);
-    else if (mqtt_user[0] == '\0')
-        nvs_erase_key(h, "mqtt_pass");
+    // Cached APs belong to the old network.
+    if (network_changed)
+        wifi_supervisor_forget_aps();
 
-    nvs_write_str_or_erase(h, "cap_host", cap_host);
-    if (cap_port_str[0] != '\0')
-    {
-        int p = atoi(cap_port_str);
-        if (p > 0 && p <= 65535)
-            nvs_set_u16(h, "cap_port", (uint16_t)p);
-    }
-    nvs_write_str_or_erase(h, "static_ip", sip);
-    nvs_write_str_or_erase(h, "static_gw", sgw);
-    nvs_write_str_or_erase(h, "static_nm", snm);
-
-    err = nvs_commit(h);
-    nvs_close(h);
-
-    if (err != ESP_OK)
-    {
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "NVS commit failed");
-        return ESP_OK;
-    }
-
-    // Clear stale RTC AP cache so the wand connects cleanly to the new SSID
-    s_rtc_cache_valid = false;
-    s_rtc_channel = 0;
-
-    ESP_LOGI(TAG, "Saved new Wi-Fi credentials for SSID '%s'; rebooting in 1.2 s...", ssid);
+    ESP_LOGI(TAG, "Settings saved; rebooting in 1.2 s");
     httpd_resp_set_type(req, "text/plain");
-    httpd_resp_sendstr(req, "Settings saved! MagicWand is restarting to connect to your Wi-Fi...");
+    httpd_resp_sendstr(req, "Settings saved! MagicWand is restarting...");
 
+    // Delay the reboot so the response reaches the phone.
     esp_timer_handle_t restart_timer = NULL;
     esp_timer_create_args_t targs = {};
     targs.callback = delayed_restart_cb;
     targs.name = "portal_reboot";
     if (esp_timer_create(&targs, &restart_timer) == ESP_OK)
-    {
         esp_timer_start_once(restart_timer, 1200000ULL);
-    }
 
     return ESP_OK;
 }
 
+// Any unknown URL (OS captive-portal probes) is sent to the setup page.
 static esp_err_t http_captive_redirect_handler(httpd_req_t *req, httpd_err_code_t err)
 {
     (void)err;
+    wifi_supervisor_portal_activity();
     httpd_resp_set_status(req, "302 Temporary Redirect");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
     return httpd_resp_send(req, "Redirecting to MagicWand Setup", HTTPD_RESP_USE_STRLEN);
 }
 
-static void start_provisioning_portal(void)
+// =========================================================================
+// Portal services (switched on/off by the supervisor)
+// =========================================================================
+static void portal_services_start(void)
 {
-    if (s_portal_active || s_sleeping)
-        return;
-
-    ESP_LOGW(TAG, "Starting Wi-Fi provisioning SoftAP '%s' (open http://192.168.4.1/)", PORTAL_AP_SSID);
-    s_portal_active = true;
-    xEventGroupSetBits(s_wifi_events, WIFI_PORTAL_BIT);
-    led_status_set(WAND_LED_PROVISIONING);
-
-    if (s_reconnect_timer)
-        esp_timer_stop(s_reconnect_timer);
-
-    if (!s_ap_netif)
-        s_ap_netif = esp_netif_create_default_wifi_ap();
-
-    wifi_config_t ap_cfg = {};
-    strncpy((char *)ap_cfg.ap.ssid, PORTAL_AP_SSID, sizeof(ap_cfg.ap.ssid) - 1);
-    ap_cfg.ap.ssid_len = (uint8_t)strlen(PORTAL_AP_SSID);
-    ap_cfg.ap.channel = 1;
-    ap_cfg.ap.max_connection = PORTAL_AP_MAX_CONN;
-    ap_cfg.ap.authmode = WIFI_AUTH_OPEN;
-
-    // APSTA mode allows scanning nearby SSIDs while hosting the SoftAP Web UI
-    esp_wifi_disconnect();
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_AP, &ap_cfg));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-
     if (!s_httpd)
     {
         httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
@@ -669,18 +558,10 @@ static void start_provisioning_portal(void)
 
         if (httpd_start(&s_httpd, &hcfg) == ESP_OK)
         {
-            const httpd_uri_t uri_root = {
-                .uri = "/", .method = HTTP_GET, .handler = http_root_handler, .user_ctx = NULL
-            };
-            const httpd_uri_t uri_scan = {
-                .uri = "/scan", .method = HTTP_GET, .handler = http_scan_handler, .user_ctx = NULL
-            };
-            const httpd_uri_t uri_cfg = {
-                .uri = "/config", .method = HTTP_GET, .handler = http_config_handler, .user_ctx = NULL
-            };
-            const httpd_uri_t uri_save = {
-                .uri = "/save", .method = HTTP_POST, .handler = http_save_handler, .user_ctx = NULL
-            };
+            const httpd_uri_t uri_root = {.uri = "/", .method = HTTP_GET, .handler = http_root_handler, .user_ctx = NULL};
+            const httpd_uri_t uri_scan = {.uri = "/scan", .method = HTTP_GET, .handler = http_scan_handler, .user_ctx = NULL};
+            const httpd_uri_t uri_cfg = {.uri = "/config", .method = HTTP_GET, .handler = http_config_handler, .user_ctx = NULL};
+            const httpd_uri_t uri_save = {.uri = "/save", .method = HTTP_POST, .handler = http_save_handler, .user_ctx = NULL};
             httpd_register_uri_handler(s_httpd, &uri_root);
             httpd_register_uri_handler(s_httpd, &uri_scan);
             httpd_register_uri_handler(s_httpd, &uri_cfg);
@@ -689,7 +570,7 @@ static void start_provisioning_portal(void)
         }
         else
         {
-            ESP_LOGE(TAG, "Failed to start provisioning HTTP server");
+            ESP_LOGE(TAG, "Failed to start setup web server");
         }
     }
 
@@ -700,7 +581,7 @@ static void start_provisioning_portal(void)
     }
 }
 
-static void stop_provisioning_portal(void)
+static void portal_services_stop(void)
 {
     s_dns_running = false;
     if (s_httpd)
@@ -708,112 +589,9 @@ static void stop_provisioning_portal(void)
         httpd_stop(s_httpd);
         s_httpd = NULL;
     }
-    s_portal_active = false;
-    if (s_wifi_events)
-        xEventGroupClearBits(s_wifi_events, WIFI_PORTAL_BIT);
-}
-
-// =========================================================================
-// STA Reconnect & Event Handling
-// =========================================================================
-static void reconnect_timer_cb(void *arg)
-{
-    if (s_sleeping || s_portal_active)
-        return;
-
-    ESP_LOGI(TAG, "Attempting Wi-Fi reconnect (attempt %d)...", s_retry_count);
-    esp_wifi_connect();
-}
-
-static void schedule_reconnect(void)
-{
-    if (s_sleeping || s_portal_active || !s_reconnect_timer)
-        return;
-
-    static const uint32_t backoff_ms[] = {500, 1000, 2000, 4000, 8000, 15000};
-    int idx = s_retry_count;
-    if (idx >= (int)(sizeof(backoff_ms) / sizeof(backoff_ms[0])))
-        idx = (int)(sizeof(backoff_ms) / sizeof(backoff_ms[0])) - 1;
-    uint32_t delay_ms = backoff_ms[idx];
-    s_retry_count++;
-
-    esp_timer_stop(s_reconnect_timer);
-    esp_timer_start_once(s_reconnect_timer, (uint64_t)delay_ms * 1000ULL);
-}
-
-static void wifi_event_handler(void *arg,
-                               esp_event_base_t event_base,
-                               int32_t event_id,
-                               void *event_data)
-{
-    if (event_base == WIFI_EVENT)
-    {
-        switch (event_id)
-        {
-        case WIFI_EVENT_STA_START:
-            if (!s_portal_active)
-            {
-                ESP_LOGI(TAG, "WIFI_EVENT_STA_START -> connecting");
-                esp_wifi_connect();
-            }
-            break;
-
-        case WIFI_EVENT_STA_CONNECTED:
-            cache_current_ap_to_rtc();
-            break;
-
-        case WIFI_EVENT_STA_DISCONNECTED:
-            xEventGroupClearBits(s_wifi_events, WIFI_CONNECTED_BIT);
-            if (s_sleeping || s_portal_active)
-                break;
-
-            // If fast BSSID/channel connect failed on the first try, fall back to full scan
-            if (s_fast_connect_attempted && s_retry_count == 0)
-            {
-                ESP_LOGW(TAG, "Fast BSSID/channel reconnect failed; falling back to full scan");
-                s_rtc_cache_valid = false;
-                s_fast_connect_attempted = false;
-
-                wifi_config_t cfg = {};
-                if (esp_wifi_get_config(WIFI_IF_STA, &cfg) == ESP_OK)
-                {
-                    cfg.sta.bssid_set = false;
-                    cfg.sta.channel = 0;
-                    cfg.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-                    esp_wifi_set_config(WIFI_IF_STA, &cfg);
-                }
-            }
-
-            // If we have never connected since boot and exhausted initial retries,
-            // fall back automatically to SoftAP Web UI so the user can pick a new SSID.
-            // (If we already connected earlier in this session, keep backing off so a
-            // transient router reboot doesn't hijack the wand into AP mode.)
-            if (!s_has_connected_once && s_retry_count >= INITIAL_CONNECT_MAX_RETRIES)
-            {
-                ESP_LOGW(TAG, "Unable to connect after %d attempts -> launching SoftAP setup portal",
-                         s_retry_count);
-                start_provisioning_portal();
-                break;
-            }
-
-            ESP_LOGW(TAG, "Wi-Fi disconnected (attempt %d); scheduling backoff reconnect", s_retry_count + 1);
-            schedule_reconnect();
-            break;
-
-        default:
-            break;
-        }
-    }
-    else if (event_base == IP_EVENT && event_id == IP_EVENT_STA_GOT_IP)
-    {
-        ip_event_got_ip_t *ev = (ip_event_got_ip_t *)event_data;
-        ESP_LOGI(TAG, "Got IP: " IPSTR, IP2STR(&ev->ip_info.ip));
-        s_retry_count = 0;
-        s_has_connected_once = true;
-        s_fast_connect_attempted = false;
-        cache_current_ap_to_rtc();
-        xEventGroupSetBits(s_wifi_events, WIFI_CONNECTED_BIT);
-    }
+    // Wait for the DNS task to release port 53 so a re-open can bind it again.
+    for (int i = 0; i < 20 && s_dns_task_hdl; i++)
+        vTaskDelay(pdMS_TO_TICKS(50));
 }
 
 // =========================================================================
@@ -824,167 +602,39 @@ esp_err_t wifi_mgr_init(bool force_portal)
     if (s_initialized)
         return ESP_OK;
 
-    init_nvs_safe();
-
-    s_wifi_events = xEventGroupCreate();
-    configASSERT(s_wifi_events != NULL);
-
-    esp_timer_create_args_t timer_args = {};
-    timer_args.callback = reconnect_timer_cb;
-    timer_args.name = "wifi_reconn";
-    ESP_ERROR_CHECK(esp_timer_create(&timer_args, &s_reconnect_timer));
+    // Normally done by wand_stats_init(); harmless if already initialized.
+    esp_err_t err = nvs_flash_init();
+    if (err != ESP_OK)
+        return err;
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
     s_sta_netif = esp_netif_create_default_wifi_sta();
+    s_ap_netif = esp_netif_create_default_wifi_ap();
+    apply_optional_static_ip(s_sta_netif);
 
-    wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
-    ESP_ERROR_CHECK(esp_wifi_init(&cfg));
-
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        WIFI_EVENT, ESP_EVENT_ANY_ID, &wifi_event_handler, NULL, NULL));
-    ESP_ERROR_CHECK(esp_event_handler_instance_register(
-        IP_EVENT, IP_EVENT_STA_GOT_IP, &wifi_event_handler, NULL, NULL));
-
-    char ssid[36] = {0};
-    char pass[68] = {0};
-    bool has_creds = !force_portal && load_sta_credentials(ssid, sizeof(ssid), pass, sizeof(pass));
-
-    if (!has_creds)
-    {
-        ESP_LOGW(TAG, "%s -> starting SoftAP provisioning portal",
-                 force_portal ? "force_portal requested" : "No Wi-Fi credentials stored in NVS");
-        s_ap_netif = esp_netif_create_default_wifi_ap();
-        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_APSTA));
-        ESP_ERROR_CHECK(esp_wifi_start());
-        start_provisioning_portal();
-    }
-    else
-    {
-        apply_optional_static_ip(s_sta_netif);
-
-        wifi_config_t wifi_config = {};
-        strncpy((char *)wifi_config.sta.ssid, ssid, sizeof(wifi_config.sta.ssid) - 1);
-        strncpy((char *)wifi_config.sta.password, pass, sizeof(wifi_config.sta.password) - 1);
-        wifi_config.sta.pmf_cfg.capable = true;
-        wifi_config.sta.pmf_cfg.required = false;
-        wifi_config.sta.listen_interval = 3;
-
-        if (s_rtc_cache_valid && s_rtc_channel > 0)
-        {
-            memcpy(wifi_config.sta.bssid, s_rtc_bssid, 6);
-            wifi_config.sta.bssid_set = true;
-            wifi_config.sta.channel = s_rtc_channel;
-            wifi_config.sta.scan_method = WIFI_FAST_SCAN;
-            s_fast_connect_attempted = true;
-            ESP_LOGI(TAG, "Connecting to '%s' using RTC-cached channel %u", ssid, s_rtc_channel);
-        }
-        else
-        {
-            wifi_config.sta.scan_method = WIFI_ALL_CHANNEL_SCAN;
-            wifi_config.sta.sort_method = WIFI_CONNECT_AP_BY_SIGNAL;
-            ESP_LOGI(TAG, "Connecting to saved SSID '%s'", ssid);
-        }
-
-        ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
-        ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config));
-        ESP_ERROR_CHECK(esp_wifi_start());
-        ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MAX_MODEM));
-    }
-
-    s_initialized = true;
-    return ESP_OK;
+    const wand_settings_t *cfg = wand_settings_get();
+    // Set before the radio starts so the first DHCP request already carries it;
+    // otherwise the router lists the wand as "espressif".
+    if (esp_netif_set_hostname(s_sta_netif, cfg->hostname) != ESP_OK)
+        ESP_LOGW(TAG, "Setting hostname '%s' failed", cfg->hostname);
+    const wifi_supervisor_portal_ops_t ops = {
+        .start_services = portal_services_start,
+        .stop_services = portal_services_stop,
+    };
+    err = wifi_supervisor_start(cfg->wifi_ssid, cfg->wifi_pass, force_portal, s_sta_netif, s_ap_netif, &ops);
+    if (err == ESP_OK)
+        s_initialized = true;
+    return err;
 }
 
-bool wifi_mgr_wait_connected(TickType_t timeout_ticks)
-{
-    if (!s_wifi_events)
-        return false;
-
-    EventBits_t bits = xEventGroupWaitBits(
-        s_wifi_events,
-        WIFI_CONNECTED_BIT,
-        pdFALSE,
-        pdTRUE,
-        timeout_ticks);
-
-    return (bits & WIFI_CONNECTED_BIT) != 0;
-}
-
-bool wifi_mgr_is_connected(void)
-{
-    if (!s_wifi_events)
-        return false;
-    return (xEventGroupGetBits(s_wifi_events) & WIFI_CONNECTED_BIT) != 0;
-}
-
-bool wifi_mgr_is_portal_active(void)
-{
-    return s_portal_active;
-}
-
-int wifi_mgr_get_rssi(void)
-{
-    if (!wifi_mgr_is_connected())
-        return 0;
-
-    wifi_ap_record_t info = {};
-    if (esp_wifi_sta_get_ap_info(&info) == ESP_OK)
-        return info.rssi;
-    return 0;
-}
-
-void wifi_mgr_prepare_deep_sleep(void)
-{
-    s_sleeping = true;
-    if (s_reconnect_timer)
-        esp_timer_stop(s_reconnect_timer);
-
-    if (s_portal_active)
-        stop_provisioning_portal();
-
-    cache_current_ap_to_rtc();
-    esp_wifi_disconnect();
-    esp_wifi_stop();
-}
-
-void wifi_mgr_get_mqtt_uri(char *buf, size_t buf_len)
-{
-    if (!buf || buf_len == 0)
-        return;
-
-    if (nvs_read_str("mqtt_uri", buf, buf_len))
-        return;
-
-    snprintf(buf, buf_len, "mqtt://192.168.2.145:1883");
-}
-
-void wifi_mgr_get_mqtt_credentials(char *user_buf, size_t user_len,
-                                   char *pass_buf, size_t pass_len)
-{
-    if (user_buf && user_len > 0)
-        nvs_read_str("mqtt_user", user_buf, user_len);
-    if (pass_buf && pass_len > 0)
-        nvs_read_str("mqtt_pass", pass_buf, pass_len);
-}
-
-void wifi_mgr_get_capture_server(char *host_buf, size_t host_len, uint16_t *port_out)
-{
-    if (host_buf && host_len > 0)
-    {
-        if (!nvs_read_str("cap_host", host_buf, host_len))
-            snprintf(host_buf, host_len, "192.168.1.198");
-    }
-
-    if (port_out)
-    {
-        uint16_t port = 5000;
-        nvs_handle_t h;
-        if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &h) == ESP_OK)
-        {
-            nvs_get_u16(h, "cap_port", &port);
-            nvs_close(h);
-        }
-        *port_out = port;
-    }
-}
+bool wifi_mgr_wait_connected(TickType_t timeout_ticks) { return wifi_supervisor_wait_connected(timeout_ticks); }
+bool wifi_mgr_is_connected(void)                       { return wifi_supervisor_is_connected(); }
+bool wifi_mgr_is_portal_active(void)                   { return wifi_supervisor_is_portal_active(); }
+int wifi_mgr_get_rssi(void)                            { return wifi_supervisor_get_rssi(); }
+void wifi_mgr_prepare_deep_sleep(void)                 { wifi_supervisor_stop_for_sleep(); }
+void wifi_mgr_notify_pickup(void)                      { wifi_supervisor_notify_pickup(); }
+void wifi_mgr_set_app_busy(bool busy)                  { wifi_supervisor_set_app_busy(busy); }
+void wifi_mgr_request_portal(void)                     { wifi_supervisor_request_portal(); }
+void wifi_mgr_get_stats(wifi_mgr_stats_t *out)         { wifi_supervisor_get_stats(out); }
+void wifi_mgr_set_change_callback(void (*cb)(void))    { wifi_supervisor_set_change_callback(cb); }

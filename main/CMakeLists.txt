@@ -20,18 +20,16 @@ idf_component_register(
         esp_timer
         driver
         spi_flash
+        wpa_supplicant  # esp_wnm.h: 802.11v BSS transition queries when roaming
 
         # Third-party libs
         esp-tflite-micro
         esp32_BNO08x
 )
 
-# Define external tip LED GPIO numbers here once wired (leave unset for logical-only mode;
-# the OMGS3 onboard WS2812B power rail IO34 is always gated LOW to eliminate sleep leakage):
-#   WAND_LED_R_GPIO=GPIO_NUM_...
-#   WAND_LED_G_GPIO=GPIO_NUM_...
-#   WAND_LED_B_GPIO=GPIO_NUM_...
-#   WAND_LED_PWR_GPIO=GPIO_NUM_...
+# Status LED backend (LP5813 custom PCB / 3-MOSFET prototype / none), LP5813 options,
+# and the haptic motor GPIO are configured in main/Kconfig.projbuild
+# (idf.py menuconfig -> "Magic Wand Hardware"); defaults live in sdkconfig.defaults.
 
 # Relax warnings for TFLM and third-party headers
 target_compile_options(${COMPONENT_LIB} PRIVATE

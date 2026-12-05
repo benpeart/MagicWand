@@ -9,7 +9,10 @@
 #include "data_types.h"
 #include "battery_fg.h"
 #include "led_status.h"
+#include "haptic.h"
 #include "wifi_mgr.h"
+#include "wand_stats.h"
+#include "wand_settings.h"
 #include "gesture_task.h"
 #include "inference_task.h"
 #include "ha_task.h"
@@ -20,7 +23,7 @@
 //   1 = Training-data capture mode (streams 64-pt 2D spells to Python over TCP)
 //   0 = Live inference + Home Assistant MQTT mode
 // =========================================================================
-#define WAND_CAPTURE_MODE 1
+#define WAND_CAPTURE_MODE 0
 
 static const char *TAG = "main";
 
@@ -50,8 +53,10 @@ static void protect_active_pins_from_light_sleep(void)
         ESP_ERROR_CHECK(gpio_sleep_sel_dis(pin));
     }
 
-    // Protect OMGS3 onboard RGB pins (IO34/IO35) and any wired external tip LED pins
+    // Protect OMGS3 onboard RGB pins (IO34/IO35), the status LED backend pins
+    // (LP5813 EN or the prototype PWM gates), and the haptic motor gate
     led_status_protect_from_light_sleep();
+    haptic_protect_from_light_sleep();
 }
 
 static void configure_power_management(void)
@@ -91,10 +96,16 @@ extern "C" void app_main(void)
     //    such as OMGS3 IO34/IO35 and any future digital tip LEDs after deep sleep).
     gpio_deep_sleep_hold_dis();
 
+    // NVS first: Wi-Fi settings, the known-AP table, calibration state and the
+    // boot/wake/spell counters all live there, and gesture_task reads them.
+    wand_stats_init();
+    wand_settings_load(); // Wi-Fi, Home Assistant and tuning settings (setup portal)
+
     // 1. Initialize hardware peripherals while Auto Light-Sleep is still disabled
     //    so reset delays and SPI/I2C handshakes on battery cannot glitch.
+    battery_fg_init(); // Creates the shared OMGS3 I2C bus (MAX17048 + LP5813)
     led_status_init();
-    battery_fg_init();
+    haptic_init();
     queues_init();
 
     // Start IMU/gesture pipeline first (Core 1) so pickup settle overlaps
@@ -107,7 +118,7 @@ extern "C" void app_main(void)
     protect_active_pins_from_light_sleep();
     configure_power_management();
 
-    // 3. Initialize unified NVS + Wi-Fi stack once for both firmware modes.
+    // 3. Start networking (both firmware modes); non-blocking.
     ESP_ERROR_CHECK(wifi_mgr_init(false));
 
     // 4. Start mode-specific downstream tasks.

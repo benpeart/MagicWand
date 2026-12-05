@@ -1,0 +1,51 @@
+# Host (PC) unit tests for the wand's platform-independent logic.
+#
+# What: builds each test suite as a normal PC program and registers it with
+# CTest. Why a separate CMake project: the repository root is an ESP-IDF
+# project that only the ESP32-S3 cross-compiler can build; these tests compile
+# the pure C/C++ modules with the PC's own compiler (MSVC on Windows, gcc or
+# clang on Linux/macOS) so they run in seconds without hardware.
+#
+# VS Code: CMake Tools uses this folder (.vscode/settings.json
+# "cmake.sourceDirectory"); pick a kit, Build, then run the Testing panel.
+# Command line: see docs/build_and_test.md section 1.
+cmake_minimum_required(VERSION 3.16)
+project(magic_wand_host_tests LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+set(MAIN_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../main)
+
+enable_testing()
+
+# Warnings are errors on every compiler, matching the firmware's strictness.
+function(wand_host_test name)
+    cmake_parse_arguments(T "" "" "SOURCES" ${ARGN})
+    add_executable(${name} ${T_SOURCES})
+    target_include_directories(${name} PRIVATE ${MAIN_DIR})
+    if(MSVC)
+        # /utf-8: sources contain UTF-8 comments. _USE_MATH_DEFINES: M_PI.
+        # _CRT_SECURE_NO_WARNINGS: the code uses portable snprintf/strncpy.
+        target_compile_options(${name} PRIVATE /W4 /WX /utf-8)
+        target_compile_definitions(${name} PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+    else()
+        target_compile_options(${name} PRIVATE -Wall -Wextra -Werror)
+        target_link_libraries(${name} PRIVATE m)
+    endif()
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+wand_host_test(wifi_policy
+    SOURCES ${MAIN_DIR}/wifi_policy.c test_wifi_policy_host.c)
+
+wand_host_test(imu_cal_guide
+    SOURCES ${MAIN_DIR}/imu_cal_guide.c test_imu_cal_guide_host.c)
+
+wand_host_test(settings_rules
+    SOURCES ${MAIN_DIR}/settings_rules.c test_settings_rules_host.c)
+
+wand_host_test(gesture_normalize
+    SOURCES ${MAIN_DIR}/gesture_normalize.cpp test_gesture_normalize_host.cpp)

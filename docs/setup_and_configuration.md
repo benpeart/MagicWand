@@ -17,10 +17,14 @@ This guide walks through configuring your development machine, setting up the Ma
    * **Windows:** The OMGS3 uses the ESP32-S3's native **USB-Serial/JTAG** interface and enumerates automatically with Windows' built-in USB Serial Device driver (no CP210x driver required).
    * **Linux:** Add your user to the `dialout` group (`sudo usermod -aG dialout $USER`) and log back in.
 
-### B. Host C++ Compiler (Unit Tests)
-To run the fast host-side normalization unit tests (`test/test_gesture_normalize_host.cpp`), install any C++17 compiler:
-* **Linux / macOS:** `g++` or `clang++`
-* **Windows:** MinGW-w64 (`g++` via MSYS2) or WSL2
+### B. Host Compiler (Unit Tests)
+The host unit tests ([Build & Test §1](build_and_test.md#1-run-the-host-unit-tests)) are built with your PC's own C/C++ compiler. ESP-IDF's compilers only produce ESP32 code, and VS Code's C/C++ extension has no compiler of its own.
+* **Windows:** **Build Tools for Visual Studio 2022** with the **Desktop development with C++** workload (or the same workload in Visual Studio 2022). It includes MSVC, CMake and Ninja.
+  ```powershell
+  winget install Microsoft.VisualStudio.2022.BuildTools --override "--wait --passive --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
+  ```
+  In VS Code, also install **CMake Tools** (part of the *C/C++ Extension Pack*) to run and debug the tests from the Testing panel.
+* **Linux / macOS:** `gcc`/`g++` or `clang`, plus `cmake` (3.16 or newer).
 
 ### C. Python Environment (Live 2D Visualizer, Capture & ML Training)
 Create a dedicated Python 3.10–3.12 virtual environment from the repository root:
@@ -45,24 +49,30 @@ pip install numpy matplotlib tensorflow
 
 ## 2. Wand Firmware Configuration
 
-### A. Automatic SoftAP Wi-Fi Setup Portal (`MagicWand-Setup`)
-No hardcoded Wi-Fi SSID or password files are required. All network and server settings are stored persistently in NVS (`wand_cfg` namespace):
+### A. Wi-Fi Setup Portal (`MagicWand-Setup-XXXX`)
+Every Wi-Fi and Home Assistant setting can be changed **on the wand itself**, in a setup web page, with no build environment. The values are kept in the wand's NVS. How the wand decides when to show the portal, and why, is in [Wi-Fi Design](wifi_design.md) §9; the full list of settings and their rules is in §13.
 
-1. Flash and boot the wand. If no Wi-Fi credentials are stored in NVS—or if the wand cannot connect to its saved network after 5 retries on boot—it automatically starts an open SoftAP named **`MagicWand-Setup`** (LED enters slow blue breathing).
-2. Connect a phone or laptop to **`MagicWand-Setup`**. A captive portal should open automatically; if not, navigate to **`http://192.168.4.1/`**.
-3. The Web UI automatically scans nearby 2.4 GHz networks (`Scan Wi-Fi Networks`). Tap an SSID to populate it, enter the password, and optionally expand **Home Assistant MQTT, Capture Server & Static IP** to adjust the pre-filled defaults:
-   * **MQTT Broker URI:** Static IPv4 of your Home Assistant / Mosquitto broker (default `mqtt://192.168.2.145:1883`).
-   * **MQTT Username / Password:** Optional Home Assistant MQTT credentials.
-   * **Training Capture Server IP & Port:** IPv4 and port of the machine running `data/wifi_capture_gestures.py` (default `192.168.1.198`, port `5000`).
-   * **Static IPv4 / Gateway / Netmask:** Optional (defaults `192.168.2.71` / `192.168.2.1` / `255.255.255.0`). Setting all three eliminates the 500–1500 ms DHCP handshake after Deep Sleep wake for sub-500 ms reconnect. Ensure the gateway sits inside the same subnet as the static IP.
-4. Click **Save & Connect**. Settings are saved to NVS, stale RTC BSSID cache is cleared, and the wand reboots onto your Wi-Fi network.
-   * On DHCP networks, the wand advertises the hostname **`magic-wand`** (`CONFIG_LWIP_LOCAL_HOSTNAME="magic-wand"` in `sdkconfig.defaults`). Static IP skips DHCP Option 12, so set a friendly client alias on your router if desired.
+**Defaults (optional, for whoever builds the firmware):** `idf.py menuconfig` → *Magic Wand Settings (defaults)* sets the values a freshly flashed wand starts with, for example your MQTT broker or a portal password other than the public `magicwand`. A wand uses a default until a value is saved in its portal, and goes back to it when the field is cleared there. You can also enter a default Wi-Fi network so new wands join without the portal; don't put passwords in `sdkconfig.defaults` or commit them.
 
-> **Re-entering setup mode:** Once the wand has connected successfully during a session, a transient router reboot uses capped exponential backoff instead of dropping into SoftAP mode. To re-open `MagicWand-Setup`, either boot out of range of the saved AP (falls back after 5 failed attempts) or wipe only NVS while keeping your firmware intact:
-> ```bash
-> python "$IDF_PATH/components/partition_table/parttool.py" --port COMx erase_partition --partition-name=nvs
-> ```
-> *(Or run `idf.py -p COMx erase-flash build flash monitor` to wipe and reflash in one step.)*
+1. **Open the portal by picking the wand up.** It opens immediately when no Wi-Fi network is saved (first flash, NVS erased) or the saved password was rejected, and after about 20–30 s of failed attempts when the saved network can't be found. The LED shows **slow blue breathing** while it is open. There's no timer that re-opens it later: if it closed, pick the wand up again. A connected wand opens it from the Home Assistant **Start WiFi setup** button (§4).
+2. Join **`MagicWand-Setup-XXXX`** (the last 4 hex digits of the wand's MAC) with the portal password (`magicwand` unless changed). A captive page should open; if not, browse to **`http://192.168.4.1/`**.
+3. The page scans nearby 2.4 GHz networks. Tap your network and enter its password. The other settings are in collapsible sections. A field shows the value saved on this wand, or is empty with the default in grey; clear a field to go back to the default. Passwords are never shown: leave them blank to keep the saved one.
+   * **Hostname** (under the Wi-Fi password): the name your router lists the wand under, `magic-wand` by default; give each wand its own. The router learns it from DHCP, so with a static IP it may keep showing an old name.
+   * **Home Assistant (MQTT):** device name, device ID (unique per wand; `a-z`, `0-9`, `_`, `-`), broker URI (`mqtt://<broker IP>:1883`; use an IP, `.local` names don't resolve), MQTT username and password.
+   * **Setup portal:** the portal's own password (8–63 characters; anyone who joins can change every setting, so change the public default) and how long it stays open with nobody connected.
+   * **Advanced Wi-Fi:** optional static IP (IP, gateway and netmask together, DNS optional), roaming threshold and hysteresis, DHCP timeout, maximum retry delay, and whether a reboot is allowed as the last repair step. Leave the static IP empty and reserve an address for the wand in your router's DHCP instead: the firmware re-requests its last address on wake, which is almost as fast.
+   * **Wand:** whether to prompt for IMU calibration until one succeeds, and the training capture server (the machine running `data/wifi_capture_gestures.py`).
+4. Tap **Save & Restart**. Every value is checked first; if one is rejected the page says which and nothing is saved. Otherwise the wand saves, forgets the access points it learned on the old network if the network or password changed, and restarts with the new settings. On DHCP it uses the hostname **`magic-wand`**.
+
+**While the portal is open** the wand doesn't deep-sleep. It closes after the portal timeout (default 5 minutes) with no phone joined. With a saved network, the wand keeps retrying it every 60 s in the background and closes the portal once it connects.
+
+**Back to factory defaults:** erase only NVS while keeping the firmware:
+```bash
+python "$IDF_PATH/components/partition_table/parttool.py" --port COMx erase_partition --partition-name=nvs
+```
+*(Or `idf.py -p COMx erase-flash flash monitor` to wipe everything and reflash.)* This also clears the calibration status and the boot/spell counters, but not the BNO085's own saved calibration. Use it if the portal password is forgotten.
+
+**Network settings for best battery life and roaming** (UniFi example: DTIM 3, BSS Transition, fixed channels 1/6/11, DHCP reservation, firewall rule for MQTT): [Wi-Fi Design](wifi_design.md) §2.
 
 ### B. Hardware Pinout Verification (OMGS3)
 Verify these defaults in `sdkconfig.defaults` and `main/led_status.cpp` match your OMGS3 wiring:
@@ -78,19 +88,51 @@ Verify these defaults in `sdkconfig.defaults` and `main/led_status.cpp` match yo
   * MAX17048 Fuel Gauge: `IO8` (`SDA`), `IO9` (`SCL`), addr `0x36`, `IO33` (`VBUS`) — handled by `main/battery_fg.cpp`. `IO33` (`VBUS`) also gates Auto Light-Sleep off while plugged into USB-C so flashing/monitoring stays stable.
   * Onboard WS2812B: `IO34` (`RGB_PWR`), `IO35` (`RGB_DATA`) — driven LOW, protected across light sleep via `gpio_sleep_sel_dis()`, and held LOW across deep sleep via `gpio_hold_en()` + `gpio_deep_sleep_hold_en()` in `main/led_status.cpp` / `main/gesture_task.cpp`.
 * **IMU Mounting Axis (`main/gesture_normalize.h`):**
-  * Default assumes BNO085 silkscreen `+X` points toward the handle, so the shaft-tip unit vector is `(-1, 0, 0)`. Update `WAND_SHAFT_AXIS_{X,Y,Z}` if mounted differently.
-* **External Tip LED Feedback (`main/led_status.cpp` / `main/CMakeLists.txt`):**
-  * Configure `WAND_LED_{R,G,B}_GPIO` on spare pins (`IO1`, `IO2`, `IO7`) and optional `WAND_LED_PWR_GPIO` (`IO11`) when wired (see [Hardware Design & Power Guide](hardware_design.md)).
+  * Default assumes the BNO085/BNO086 `+X` axis points toward the pommel (handle end), so the shaft-tip unit vector is `(-1, 0, 0)`. Update `WAND_SHAFT_AXIS_{X,Y,Z}` if mounted differently.
+* **Status LEDs & Haptic (`idf.py menuconfig` → Magic Wand Hardware, `main/Kconfig.projbuild`):**
+  * **Custom PCB (default):** `WAND_LED_BACKEND_LP5813`: TI LP5813 on the OMGS3 I2C bus (`IO8`/`IO9`, addr `0x50`), `EN` on `IO1`, 1–4 common-anode RGB LEDs (`WAND_LP5813_LED_COUNT`), boost `WAND_LP5813_BOOST_MV` = 4500, per-color current/white balance `WAND_LP5813_DC_{RED,GREEN,BLUE}`. If the chip doesn't answer, the firmware logs a warning and runs without LEDs.
+  * **Prototype:** `WAND_LED_BACKEND_GPIO_PWM`: one RGB LED via three low-side MOSFETs, gates on `WAND_LED_{R,G,B}_GPIO` (default `IO1`/`IO2`/`IO11`).
+  * **Haptic motor:** `WAND_HAPTIC_GPIO` (default `IO7`, `-1` if not fitted) and `WAND_HAPTIC_PULSE_MS`.
+  * Wiring and schematic: [Hardware Design & Power Guide](hardware_design.md) §2 (prototype) and §4 (custom PCB).
 
 ---
 
-## 3. One-Time BNO085 Calibration (CEVA / Hillcrest Procedure)
+## 3. BNO085 IMU Calibration (Guided)
 
-Per CEVA/Hillcrest Doc 1000-4044, dynamic calibration is **disabled during normal runtime** so mid-spell recalibration steps never corrupt gestures. (Even with dynamic calibration disabled, the BNO085 still updates stationary gyro zero-rate bias automatically when resting.) Perform this one-time calibration after assembling the wand:
+The BNO085's accelerometer and gyroscope are calibrated once, in the assembled wand, and the result is saved in the BNO085's own flash (CEVA/Hillcrest Doc 1000-4044). Dynamic calibration stays **off** during normal use, so the sensor can't recalibrate itself in the middle of a spell. (It still refreshes the gyro zero-rate bias whenever the wand rests.) Magnetometer calibration isn't needed: the wand uses the Game Rotation Vector, which ignores the magnetometer.
 
-1. Trigger calibration by calling `gesture_task_request_calibration()` (for example, from your calibration build/command) and watch the serial monitor (`idf.py -p COMx monitor`).
-2. When the LED enters the **Calibrating** magenta pulse (and serial logs prompt you):
-   * Hold the assembled wand steady in **4–6 distinct orientations** (~1 second each—tip up, tip down, flat, rolled 90°, rolled 180°) until Game Rotation Vector, Linear Accelerometer, and Calibrated Gyroscope accuracy reach **Medium (`2`)** or **High (`3`)**.
-   * Set the wand completely stationary on a flat table for **2.5–3 seconds** to lock the gyroscope zero-rate bias.
-3. The firmware calls `imu.dynamic_calibration_save()` to write the Dynamic Calibration Data (DCD) into the BNO085's internal flash, then calls `imu.dynamic_calibration_autosave_disable()` and `imu.dynamic_calibration_disable(BNO08xCalSel::all)` for normal runtime.
-4. *(Optional)* Magnetometer calibration is **not** needed—the wand uses **Game Rotation Vector**, which fuses only accelerometer + gyroscope and is immune to household magnetic interference.
+**Starting it:**
+* **Automatically:** until a calibration has succeeded once, the wand runs it on the first pickup after every power-on or reset (`WAND_IMU_CAL_PROMPT`, default on). It doesn't run after an ordinary deep-sleep wake.
+* **From Home Assistant:** press **Calibrate IMU** on the wand's device page (§4). If the wand is asleep, the press is delivered when it next wakes.
+
+Either way, calibration starts only once the wand is **in your hand and held still**, never while it lies on the table.
+
+**Procedure** (LED: **magenta pulse** for the whole procedure):
+1. Hold the wand still in one orientation for about 1 second. A short **cyan flash and a buzz** confirm the pose.
+2. Turn the wand to a clearly different orientation (at least 45° away: tip up, tip down, flat, rolled 90°, rolled 180°) and hold it still again. Repeat until **4 poses** are confirmed. A longer flash and buzz mean all poses are done.
+3. **Lay the wand flat on a table** and leave it untouched for about 3 seconds.
+4. Result: a cyan flash and a long buzz mean the calibration was saved. A double amber blink means it failed, and the previous calibration is kept.
+
+The whole procedure must finish within 60 seconds. Calibration only counts as successful when all poses and the rest were done **and** the sensor reports at least medium accuracy. The sensor's accuracy flag alone isn't trusted, because it can already read "medium" from an earlier calibration.
+
+**Checking the result:** the *IMU calibration* diagnostic in Home Assistant shows `ok`, `timeout` (poses or rest not completed in time), `low_accuracy` (procedure done but accuracy stayed low; repeat it more slowly), `save_failed` or `never`. *IMU accuracy* shows the live rotation-vector accuracy (0–3). The serial log (`idf.py -p COMx monitor`) prints each step.
+
+The pose logic lives in `main/imu_cal_guide.c` and is unit-tested on a PC (`test/test_imu_cal_guide_host.c`).
+
+---
+
+## 4. Home Assistant
+
+The wand uses MQTT discovery, so it appears automatically as a device named **Magic Wand** once the broker settings are saved (§2A) and the firmware is built in live-inference mode (`WAND_CAPTURE_MODE 0` in `main/main.cpp`; the capture build doesn't run the Home Assistant task).
+
+| Entity | Type | Notes |
+| :--- | :--- | :--- |
+| Spell | Event | Fires for every recognized spell; attributes carry confidence, margin, battery and RSSI. Use it as an automation trigger |
+| Battery | Sensor | State of charge (%) |
+| Calibrate IMU | Button | Starts the guided calibration (§3) |
+| Start WiFi setup | Button | Opens the setup portal while connected (§2A) |
+| ~26 diagnostics | Sensors / binary sensors | Wi-Fi (RSSI, access point, channel, IP, connect time, reconnects, roams, driver restarts, last disconnect reason), power (voltage, charge rate, USB power), system (uptime, boots, wakes, reset reason, free heap, LED driver), IMU (state: `ok` / `stalled` / `not_found`, accuracy, report timeouts, calibration result) and spell counts. Full list: [Wi-Fi Design](wifi_design.md) §11 |
+
+All values are **retained** on the broker, so Home Assistant shows the last known values while the wand sleeps. Topics are under `wand/<device ID>/` (`spell`, `battery`, `diag`, `status`, `cmd`). If you change the device ID in the portal, the wand removes the entities it created under the old ID.
+
+The buttons rely on a **persistent MQTT session**: the wand connects with its device ID as a fixed MQTT client ID and `clean_session = false`, so the broker holds a button press for a sleeping wand. Mosquitto (the Home Assistant add-on) does this by default. Two wands with the same device ID would disconnect each other, so give each wand its own in the portal.

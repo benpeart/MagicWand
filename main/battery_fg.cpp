@@ -1,4 +1,5 @@
 #include "battery_fg.h"
+#include <math.h>
 
 #include "driver/i2c_master.h"
 #include "driver/gpio.h"
@@ -21,6 +22,14 @@ static const char *TAG = "battery_fg";
 #define MAX17048_REG_VCELL        0x02 // 78.125 uV / LSB
 #define MAX17048_REG_SOC          0x04 // MSB = integer %, LSB = 1/256 %
 #define MAX17048_REG_VERSION      0x08 // IC production version
+#define MAX17048_REG_HIBRT        0x0A // Hibernate thresholds (ActThr:HibThr)
+#define MAX17048_REG_CRATE        0x16 // Signed charge rate, 0.208 %/hr per LSB
+
+// HIBRT = 0x8030 is the MAX17048 power-on default (auto-hibernate after the cell
+// voltage has been quiet for ~6 min). 0xFFFF forces hibernate immediately (3 uA
+// instead of 23 uA) while still fuel-gauging, used just before deep sleep.
+#define MAX17048_HIBRT_AUTO       0x8030
+#define MAX17048_HIBRT_ALWAYS     0xFFFF
 
 static i2c_master_bus_handle_t s_bus_hdl = NULL;
 static i2c_master_dev_handle_t s_dev_hdl = NULL;
@@ -41,6 +50,15 @@ static esp_err_t max17048_read_u16(uint8_t reg, uint16_t *out_val)
 
     *out_val = (uint16_t)(((uint16_t)rx[0] << 8) | rx[1]);
     return ESP_OK;
+}
+
+static esp_err_t max17048_write_u16(uint8_t reg, uint16_t val)
+{
+    if (!s_dev_hdl)
+        return ESP_ERR_INVALID_STATE;
+
+    const uint8_t tx[3] = {reg, (uint8_t)(val >> 8), (uint8_t)(val & 0xFF)};
+    return i2c_master_transmit(s_dev_hdl, tx, sizeof(tx), MAX17048_XFER_TIMEOUT_MS);
 }
 
 esp_err_t battery_fg_init(void)
@@ -103,6 +121,12 @@ esp_err_t battery_fg_init(void)
     s_fg_present = true;
     s_initialized = true;
 
+    // Restore default auto-hibernate after a deep sleep forced HIBRT = 0xFFFF,
+    // so the gauge tracks actively while the wand is awake.
+    err = max17048_write_u16(MAX17048_REG_HIBRT, MAX17048_HIBRT_AUTO);
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to restore MAX17048 HIBRT: %s", esp_err_to_name(err));
+
     uint16_t ver = 0;
     if (max17048_read_u16(MAX17048_REG_VERSION, &ver) == ESP_OK)
     {
@@ -161,9 +185,49 @@ float battery_fg_read_voltage(void)
     return (float)raw * 78.125e-6f;
 }
 
+float battery_fg_read_charge_rate(void)
+{
+    if (!s_initialized)
+        battery_fg_init();
+    if (!s_fg_present || !s_fg_lock)
+        return NAN;
+
+    uint16_t raw = 0;
+    xSemaphoreTake(s_fg_lock, portMAX_DELAY);
+    esp_err_t err = max17048_read_u16(MAX17048_REG_CRATE, &raw);
+    xSemaphoreGive(s_fg_lock);
+
+    if (err != ESP_OK)
+        return NAN;
+
+    return (float)(int16_t)raw * 0.208f;
+}
+
 bool battery_fg_is_vbus_present(void)
 {
     if (!s_initialized)
         battery_fg_init();
     return gpio_get_level(OMGS3_VBUS_SENSE_GPIO) != 0;
+}
+
+// The fuel gauge owns the OMGS3's only I2C bus; other chips (the LP5813) share it
+// through this rather than creating a second driver instance on the same pins.
+i2c_master_bus_handle_t battery_fg_get_i2c_bus(void)
+{
+    if (!s_initialized)
+        battery_fg_init();
+    return s_bus_hdl; // May be non-NULL even if the MAX17048 itself was not found
+}
+
+void battery_fg_prepare_deep_sleep(void)
+{
+    if (!s_fg_present || !s_fg_lock)
+        return;
+
+    xSemaphoreTake(s_fg_lock, portMAX_DELAY);
+    esp_err_t err = max17048_write_u16(MAX17048_REG_HIBRT, MAX17048_HIBRT_ALWAYS);
+    xSemaphoreGive(s_fg_lock);
+
+    if (err != ESP_OK)
+        ESP_LOGW(TAG, "Failed to force MAX17048 hibernate: %s", esp_err_to_name(err));
 }

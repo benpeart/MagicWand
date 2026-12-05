@@ -9,25 +9,34 @@ extern "C" {
 /* --------------------------------------------------------------------------
  * ha_task_start()
  *
- * Dedicated Home Assistant MQTT integration task running on Core 0.
+ * Home Assistant MQTT integration (Core 0, live-inference mode only).
  *
- * KEY IMPROVEMENTS:
- *   1. Uses shared wifi_mgr (no duplicate Wi-Fi/NVS init; reconnect-safe).
- *   2. Registers MQTT event handler BEFORE calling esp_mqtt_client_start() once.
- *   3. Publishes Home Assistant MQTT Discovery using an `event` entity
- *      (homeassistant/event/magic_wand_001/spell/config) so casting the same
- *      spell back-to-back ALWAYS triggers automations.
- *   4. Re-publishes discovery on every MQTT connect and whenever Home Assistant
- *      broadcasts "online" on `homeassistant/status`.
- *   5. Power-optimized telemetry: publishes battery + RSSI on wake and
- *      piggybacked with spell casts (or every 5 minutes max while continuously
- *      awake) instead of waking the radio every 10 seconds.
+ * What it publishes (topics are per device: wand/<device ID>/..., where the
+ * device ID is a wand setting editable in the setup portal):
+ *   - spell    : an HA "event" entity, so casting the same spell twice still
+ *                triggers automations.
+ *   - battery  : retained state-of-charge.
+ *   - diag     : one retained JSON document behind ~25 diagnostic entities
+ *                (Wi-Fi health, power, IMU, calibration, counters).
+ *   - status   : availability ("online" on connect, "offline" via LWT).
+ * What it accepts: wand/<id>/cmd "calibrate" / "wifi_setup", from two HA button
+ *   entities. A persistent MQTT session delivers a press made while the wand
+ *   slept on its next wake.
+ * Why it is event-driven: it blocks until a spell, an MQTT/Wi-Fi event or the
+ *   5-minute fallback, so it never keeps the CPU out of light sleep.
+ * Discovery is retained and re-sent only when its content changes or Home
+ *   Assistant restarts. After a device ID change, the old ID's entities are removed. See docs/wifi_design.md section 11.
  * -------------------------------------------------------------------------- */
 void ha_task_start(void);
 
 // Flushes pending MQTT state, publishes a final battery update, and cleanly
 // disconnects MQTT before ESP32-S3 deep sleep.
 void ha_task_prepare_sleep(TickType_t timeout_ticks);
+
+// Something shown in the diagnostics changed (Wi-Fi event, calibration result):
+// publishes a fresh diag document soon (bursts are coalesced). Safe from any
+// task and before ha_task_start() (then it does nothing).
+void ha_task_notify_diag_changed(void);
 
 #ifdef __cplusplus
 }

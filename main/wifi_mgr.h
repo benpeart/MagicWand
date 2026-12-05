@@ -11,52 +11,81 @@ extern "C" {
 #endif
 
 // =========================================================================
-// Unified Wi-Fi Manager + Automatic SoftAP Captive Portal Web UI
-// (Shared by both ha_task and wifi_capture_task)
+// Wi-Fi Manager: the rest of the firmware's single entry point to networking
+// (used by ha_task, wifi_capture_task and gesture_task)
+//
+// What it owns:
+//   - The setup portal: a WPA2 SoftAP "MagicWand-Setup-XXXX" with captive DNS
+//     and a web page at http://192.168.4.1/ where every wand setting (Wi-Fi,
+//     Home Assistant/MQTT, portal, tuning) can be changed. The settings
+//     themselves are stored and validated by wand_settings.
+//   - The optional static IPv4 + DNS.
+// What it delegates: the station connection itself (connect, roam, detect and
+// repair failures, decide when the portal opens) to wifi_supervisor.
+//
+// Design and rationale: docs/wifi_design.md.
 // =========================================================================
-// Features:
-//  - Safe NVS initialization (erase-and-retry on full/version mismatch).
-//  - Zero hardcoded Wi-Fi credentials required: stores SSID/password, MQTT
-//    broker URI/credentials, capture server, and optional static IP in NVS.
-//  - Automatically starts a SoftAP ("MagicWand-Setup", 192.168.4.1) with a
-//    captive-portal DNS redirect and embedded HTTP Web UI allowing live Wi-Fi
-//    SSID scanning, selection, and configuration whenever:
-//      1. No Wi-Fi SSID is configured in NVS, OR
-//      2. force_portal == true, OR
-//      3. Initial STA connection fails after repeated retries.
-//  - RTC-cached BSSID/channel WIFI_FAST_SCAN + optional static IP for
-//    sub-500 ms reconnect after ESP32-S3 deep sleep.
-//  - Modem sleep enabled (WIFI_PS_MIN_MODEM) for low awake power consumption.
 
-// Initializes NVS, netif, default event loop, and Wi-Fi STA (or SoftAP Web UI
-// if unconfigured / force_portal == true). Non-blocking after start.
+// Connection health snapshot, published to Home Assistant as diagnostics.
+typedef struct
+{
+    const char *state;           // Supervisor state: "online", "backoff", "scanning", ...
+    bool connected;              // Has an IPv4 address
+    bool portal_active;
+    int8_t rssi;                 // dBm, 0 when not connected
+    uint8_t channel;
+    uint8_t bssid[6];            // Current AP
+    char ip[16];
+    uint32_t connect_ms_last;    // Time from the start of the last connection effort to IP
+    uint32_t reconnects;         // Online connections lost since boot
+    uint32_t roams;              // AP changes while online since boot
+    uint32_t repairs[6];         // Attempts per repair rung since boot (wifi_policy.h wp_rung_t)
+    uint16_t last_disc_reason;   // ESP-IDF / wifi_policy reason code
+    const char *last_disc_reason_str;
+    bool rebooted_for_repair;    // This boot was the supervisor's last-resort reboot
+    uint32_t change_counter;     // Increments on notable events (roam, repair, portal, ...)
+} wifi_mgr_stats_t;
+
+// Initializes netif, the default event loop and the Wi-Fi driver, then starts
+// the connection supervisor (or the setup portal when no SSID is saved or
+// force_portal is true). Non-blocking. Requires NVS (wand_stats_init()).
+// Also counts as the first pickup of this boot.
 esp_err_t wifi_mgr_init(bool force_portal);
 
-// Blocks until Wi-Fi acquires an IPv4 address or timeout_ticks expires.
+// Blocks until the station has an IPv4 address or timeout_ticks expires.
 bool wifi_mgr_wait_connected(TickType_t timeout_ticks);
 
 // Non-blocking connection state check.
 bool wifi_mgr_is_connected(void);
 
-// Returns true while the SoftAP provisioning Web UI is active (prevents deep sleep).
+// True while the setup portal is open (gesture_task defers deep sleep).
 bool wifi_mgr_is_portal_active(void);
 
-// Returns current AP RSSI in dBm, or 0 if disconnected.
+// Current AP RSSI in dBm, or 0 if disconnected.
 int wifi_mgr_get_rssi(void);
 
-// Cleanly caches current AP channel/BSSID to RTC memory and shuts down Wi-Fi
-// (and portal if running) prior to ESP32-S3 deep sleep.
+// Saves the known-AP cache and shuts Wi-Fi down cleanly (closing the portal)
+// before ESP32-S3 deep sleep. Blocks for at most ~1 s.
 void wifi_mgr_prepare_deep_sleep(void);
 
-// Retrieves MQTT broker URI from NVS (falls back to optional wifi_info.h / default).
-void wifi_mgr_get_mqtt_uri(char *buf, size_t buf_len);
+// gesture_task: the wand was just picked up (left ON_TABLE). Pickups are what
+// re-open the setup portal when it is needed and cut a long backoff short.
+void wifi_mgr_notify_pickup(void);
 
-// Retrieves optional MQTT username and password from NVS (empty string if unset).
-void wifi_mgr_get_mqtt_credentials(char *user_buf, size_t user_len,
-                                   char *pass_buf, size_t pass_len);
+// gesture_task: a spell is being cast/captured or the IMU is calibrating.
+// Defers roaming scans (which briefly interrupt traffic) and the reboot repair.
+void wifi_mgr_set_app_busy(bool busy);
 
-// Retrieves TCP training-capture server host and port from NVS.
-void wifi_mgr_get_capture_server(char *host_buf, size_t host_len, uint16_t *port_out);
+// Opens the setup portal now (Home Assistant "Start Wi-Fi setup" button),
+// keeping the current connection up while it is open.
+void wifi_mgr_request_portal(void);
+
+// Snapshot of connection health for diagnostics.
+void wifi_mgr_get_stats(wifi_mgr_stats_t *out);
+
+// Called (from the supervisor task) after notable connection events so a
+// consumer such as ha_task can publish fresh diagnostics. Keep it short.
+void wifi_mgr_set_change_callback(void (*cb)(void));
 
 #ifdef __cplusplus
 }

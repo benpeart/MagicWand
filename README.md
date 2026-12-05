@@ -10,7 +10,7 @@ Turn everyday home automation into wizardry. **MagicWand** pairs an **ESP32-S3**
 * **Button-Free, False-Trigger Resistant:** Uses BNO085 `ON_TABLE` pickup detection, a 250 ms handheld settling gate, an aiming-cone pitch filter (`-45°` to `+65°`), a minimum 2D angular arc-length check, and a dedicated `negative` ML class with top-1/top-2 margin rejection.
 * **Fast On-Device ML:** A compact `[1, 64, 1, 4]` Depthwise-Separable Conv2D model quantized to full-integer **INT8** runs on the ESP32-S3's ESP-NN SIMD kernels in `< 5 ms` using `< 36 KB` of tensor arena.
 * **Repeat-Safe Home Assistant Integration:** Auto-discovers as a native Home Assistant **MQTT `event` entity** (`homeassistant/event/magic_wand_001/spell/config`), so casting the same spell twice in a row (e.g., *Lumos* twice to step brightness) triggers automations every time.
-* **Zero-Hardcode Wi-Fi Provisioning & True Wake-on-Motion Sleep:** Automatically opens a **`MagicWand-Setup`** SoftAP captive portal with live SSID scanning and NVS storage whenever unconfigured or unable to connect; pairs `VBUS`-gated ESP32-S3 Auto Light-Sleep (`WIFI_PS_MAX_MODEM`, `listen_interval = 3`), OMGS3 MAX17048 battery sensing, and true **~0.13 mA BNO085 `STABILITY_DETECTOR` Deep Sleep** (`PS0/WAKE` + `HINTN` EXT0 wake) with static IP / RTC-cached fast Wi-Fi reconnect.
+* **Zero-Hardcode Wi-Fi Provisioning & True Wake-on-Motion Sleep:** Picking the wand up opens a password-protected **`MagicWand-Setup-XXXX`** captive portal with live SSID scanning whenever it is unconfigured or can't reach its network; a Wi-Fi supervisor connects in a few hundred ms, roams between access points and repairs its own connection ([Wi-Fi Design](docs/wifi_design.md)); pairs `VBUS`-gated ESP32-S3 Auto Light-Sleep (`WIFI_PS_MAX_MODEM`, `listen_interval = 3`), OMGS3 MAX17048 battery sensing, and true **~0.13 mA BNO085 `STABILITY_DETECTOR` Deep Sleep** (`PS0/WAKE` + `HINTN` EXT0 wake) with a cached known-AP table for fast reconnect.
 
 ---
 
@@ -40,7 +40,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 * **IMU:** Adafruit 9-DOF **BNO085** over **3 MHz SPI** (`DI=IO6, SDA=IO5, SCL=IO4, CS=IO10, PS0/WAKE=IO12, RST=IO13, HINTN=IO14`; `100 Hz` Game Rotation Vector + Linear Accel + Calibrated Gyro, on-change Stability Classifier, and ~0.13 mA `SH2_STABILITY_DETECTOR` wake-on-motion Deep Sleep)
 * **Firmware:** ESP-IDF v5.5+ / FreeRTOS
   * **Core 1:** BNO08x SPI/SH2 tasks + `gesture_task` (event-driven IMU segmentation, 64×4 arc-length normalization, zero-copy ping-pong queue, wake-on-motion Deep Sleep) + `inference_task` (TFLite Micro INT8)
-  * **Core 0:** `wifi_mgr` (NVS + STA + automatic `MagicWand-Setup` SoftAP Web UI + RTC fast-reconnect), `battery_fg` (OMGS3 MAX17048), `ha_task` (MQTT discovery & events) or `wifi_capture_task` (TCP training stream), and event-driven `led_status`
+  * **Core 0:** `wifi_mgr` + `wifi_supervisor` (settings, setup portal, connection supervision and roaming), `battery_fg` (OMGS3 MAX17048), `ha_task` (MQTT discovery & events) or `wifi_capture_task` (TCP training stream), and event-driven `led_status`
 
 ---
 
@@ -48,16 +48,18 @@ The default firmware and training pipeline target **8 core topologically distinc
 
 | Guide | What It Covers |
 | :--- | :--- |
-| [**Hardware Design & Power Guide**](docs/hardware_design.md) | OMGS3 pinout & required wiring changes, rigid BNO085 mounting, RF antenna clearance, LED state table & power gating, and true Wake-on-Motion Light/Deep Sleep design. |
-| [**Setup & Configuration**](docs/setup_and_configuration.md) | Development machine setup (ESP-IDF, Python venv), automatic `MagicWand-Setup` SoftAP Web UI, and the one-time CEVA/Hillcrest BNO085 calibration procedure. |
-| [**Build & Test Guide**](docs/build_and_test.md) | Building & flashing the ESP32-S3, running host-side C++ normalization unit tests, and live 2D spell verification (`--verify-only`) before recording training data. |
+| [**Hardware Design & Power Guide**](docs/hardware_design.md) | OMGS3 pinout, prototype wiring, **complete custom-PCB schematic, netlist & BOM** (BNO086, LP5813 RGB LED driver, haptic, Hall stand switch, USB-C), LED states, low-power mods and Wake-on-Motion deep sleep. |
+| [**PCB Design Prompt**](docs/pcb_design_prompt.md) | Ready-to-paste prompt for having Claude lay out the custom wand PCB (KiCad / EasyEDA Pro). |
+| [**Setup & Configuration**](docs/setup_and_configuration.md) | Development machine setup (ESP-IDF, Python venv), the `MagicWand-Setup-XXXX` Wi-Fi setup portal, the guided BNO085 calibration, and the Home Assistant entities, buttons and diagnostics. |
+| [**Wi-Fi Design**](docs/wifi_design.md) | How the wand connects fast, roams between access points and repairs its own connection; when the setup portal opens; recommended router (UniFi) settings; Home Assistant diagnostics. |
+| [**Build & Test Guide**](docs/build_and_test.md) | Building & flashing the ESP32-S3, running the host-side unit tests (normalization, Wi-Fi policy, IMU calibration), and live 2D spell verification (`--verify-only`) before recording training data. |
 | [**Training & Deployment Guide**](docs/training_and_deployment.md) | Collecting training data (spells + `negative` class), training and exporting the INT8 model to `main/model.cpp`, switching to live inference mode, and configuring Home Assistant automations. |
 
 ---
 
 ## Quick Start
 
-1. **Configure your machine & wand:** Follow [Setup & Configuration](docs/setup_and_configuration.md) to install ESP-IDF + Python dependencies, flash the wand, connect to its **`MagicWand-Setup`** Wi-Fi AP (`http://192.168.4.1/`) to pick your Wi-Fi network + capture/MQTT server, and run the one-time BNO085 calibration.
+1. **Configure your machine & wand:** Follow [Setup & Configuration](docs/setup_and_configuration.md) to install ESP-IDF + Python dependencies, flash the wand, pick it up and join its **`MagicWand-Setup-XXXX`** Wi-Fi (`http://192.168.4.1/`) to pick your Wi-Fi network + capture/MQTT server, and follow the guided BNO085 calibration.
 2. **Verify normalization live:** Build and flash in capture mode (`#define WAND_CAPTURE_MODE 1` in `main/main.cpp`), then run:
    ```bash
    python data/wifi_capture_gestures.py --verify-only
@@ -67,7 +69,7 @@ The default firmware and training pipeline target **8 core topologically distinc
    ```bash
    python training/training_script.py --data-dir data/raw
    ```
-4. **Deploy to Home Assistant:** Set `#define WAND_CAPTURE_MODE 0` in `main/main.cpp`, rebuild, flash, and build automations around the auto-discovered `event.magic_wand_spell` entity.
+4. **Deploy to Home Assistant:** Set `#define WAND_CAPTURE_MODE 0` in `main/main.cpp`, rebuild, flash, and build automations around the auto-discovered `event.magic_wand_spell` entity. The **Calibrate IMU** and **Start WiFi setup** buttons and the wand's diagnostics appear on the same device page.
 
 ---
 
@@ -75,24 +77,34 @@ The default firmware and training pipeline target **8 core topologically distinc
 
 ```text
 ├── docs/
-│   ├── hardware_design.md          # OMGS3 pinout, wiring changes, LED states, power management
-│   ├── setup_and_configuration.md  # Dev machine, SoftAP Web UI config, BNO085 calibration
+│   ├── hardware_design.md          # Pinout, prototype wiring, custom-PCB schematic/BOM, power
+│   ├── pcb_design_prompt.md        # Prompt for laying out the custom wand PCB
+│   ├── setup_and_configuration.md  # Dev machine, Wi-Fi setup portal, IMU calibration, Home Assistant
+│   ├── wifi_design.md              # Wi-Fi supervisor design, router settings, HA diagnostics
 │   ├── build_and_test.md           # ESP-IDF build, host unit tests, live 2D verification
 │   └── training_and_deployment.md  # Data capture, INT8 training, HA deployment
 ├── main/
 │   ├── main.cpp                    # Mode switch (capture vs. inference) & power mgmt init
+│   ├── Kconfig.projbuild           # menuconfig: "Magic Wand Hardware" (LEDs, haptic), "Magic Wand Settings (defaults)"
 │   ├── data_types.h                # 100 Hz timing, 64x4 GestureWindow, GestureType enum
 │   ├── queues.cpp/.h               # Zero-copy ping-pong GestureWindow pool & queues
 │   ├── gesture_normalize.cpp/.h    # 64-pt arc-length 2D tip-trajectory normalizer
-│   ├── gesture_task.cpp/.h         # BNO085 sampling, settling gate, aiming cone, WoM deep sleep
+│   ├── gesture_task.cpp/.h         # BNO085 sampling, settling gate, aiming cone, guided calibration, WoM deep sleep
+│   ├── imu_cal_guide.c/.h          # Pure-C pose/rest logic for the guided IMU calibration (host-tested)
+│   ├── wand_stats.cpp/.h           # NVS init + persistent boot/wake/spell counters and calibration status
+│   ├── wand_settings.cpp/.h        # All portal-editable settings: menuconfig defaults + NVS overrides
+│   ├── settings_rules.c/.h         # Pure-C validation of setting values (host-tested)
 │   ├── inference_task.cpp/.h       # TFLite Micro [1, 64, 1, 4] INT8 runner + margin filter
 │   ├── model.cpp/.h                # Auto-generated INT8 TFLite C++ model array
-│   ├── battery_fg.cpp/.h           # OMGS3 MAX17048G+T10 I2C fuel gauge + VBUS reader
-│   ├── wifi_mgr.cpp/.h             # NVS + STA + automatic SoftAP Web UI + RTC fast-reconnect
-│   ├── ha_task.cpp/.h              # Home Assistant MQTT event discovery & MAX17048 telemetry
+│   ├── battery_fg.cpp/.h           # OMGS3 MAX17048 fuel gauge, VBUS reader, shared I2C bus
+│   ├── wifi_mgr.cpp/.h             # Networking API, saved settings, setup portal web page + captive DNS
+│   ├── wifi_supervisor.cpp/.h      # Station owner: fast connect, roaming, repair ladder, portal decisions
+│   ├── wifi_policy.c/.h            # Pure-C Wi-Fi decisions: reasons, AP ranking, backoff, ladder (host-tested)
+│   ├── ha_task.cpp/.h              # Home Assistant MQTT discovery, spells, diagnostics, command buttons
 │   ├── wifi_capture_task.cpp/.h    # TCP 64x4 CSV streamer for training & live 2D verify
 │   ├── serial_capture_task.cpp/.h  # Optional UART 64x4 CSV streamer
-│   ├── led_status.cpp/.h           # Event-driven LED controller + OMGS3 RGB_PWR power gating
+│   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813 or 3-MOSFET PWM backend)
+│   ├── haptic.cpp/.h               # Optional vibration motor pulse on accepted spells
 │   └── magic_wand.yaml             # Home Assistant dashboard card (event + battery + RSSI)
 ├── components/esp32_BNO08x/        # Vendored BNO08x driver with PS0/WAKE & WoM sleep support
 ├── data/
@@ -100,6 +112,11 @@ The default firmware and training pipeline target **8 core topologically distinc
 ├── training/
 │   └── training_script.py          # Subject-split Conv2D trainer & INT8 model.cpp exporter
 ├── test/
-│   └── test_gesture_normalize_host.cpp  # Host C++ invariance & separability test suite
-└── sdkconfig.defaults              # OMGS3 flash/PSRAM, BNO085 SPI+WAKE GPIOs, 160 MHz DFS & PM
+│   ├── CMakeLists.txt                   # Host unit tests (MSVC / gcc / clang) registered with CTest
+│   ├── run_host_tests.ps1               # Windows: build + run all host tests with MSVC
+│   ├── test_gesture_normalize_host.cpp  # Host C++ invariance & separability test suite
+│   ├── test_wifi_policy_host.c          # Host tests for wifi_policy.c
+│   ├── test_imu_cal_guide_host.c        # Host tests for imu_cal_guide.c
+│   └── test_settings_rules_host.c       # Host tests for settings_rules.c
+└── sdkconfig.defaults              # OMGS3 flash/PSRAM, BNO085 SPI+WAKE GPIOs, 160 MHz DFS & PM, Wi-Fi/lwIP tuning
 ```

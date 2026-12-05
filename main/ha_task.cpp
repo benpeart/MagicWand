@@ -2,14 +2,24 @@
 #include "wifi_mgr.h"
 #include "battery_fg.h"
 #include "led_status.h"
+#include "haptic.h"
 #include "queues.h"
 #include "data_types.h"
+#include "gesture_task.h"
+#include "wand_stats.h"
+#include "wifi_policy.h"
+#include "wand_settings.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_system.h"
 #include "mqtt_client.h"
+#include "nvs.h"
+#include "sdkconfig.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <inttypes.h>
@@ -23,152 +33,394 @@ static const char *TAG = "ha_task";
 #define HA_TASK_STACK            (6 * 1024)
 
 #define MQTT_CONNECTED_BIT       BIT0
-#define MQTT_DISCOVERY_NEEDED    BIT1
+#define MQTT_DISCOVERY_NEEDED    BIT1  // Connected: publish discovery if it changed
 #define MQTT_SLEEP_REQ_BIT       BIT2
 #define MQTT_SLEEP_DONE_BIT      BIT3
 #define MQTT_PUBLISHED_BIT       BIT4
+#define MQTT_DISCOVERY_FORCE     BIT5  // Home Assistant restarted: publish discovery regardless
+#define DIAG_DIRTY_BIT           BIT6  // Something worth reporting changed
 
-// Device identity
-#define DEVICE_ID                "magic_wand_001"
-#define DEVICE_NAME              "Magic Wand"
+// Device identity. The device ID and name are wand settings (setup portal);
+// the ID keys the topics, the MQTT client ID and the entity unique IDs.
 #define DEVICE_MANUF             "Ben"
 #define DEVICE_MODEL             "Gesture Wand v2 (OMGS3)"
-#define DEVICE_SW                "2.1.0"
+#define DEVICE_SW                "2.2.0"
 
-// Topics
-#define TOPIC_SPELL_EVENT        "wand/spell"
-#define TOPIC_BATTERY            "wand/battery"
-#define TOPIC_RSSI               "wand/rssi"
-#define TOPIC_AVAILABILITY       "wand/status"
 #define TOPIC_HA_BIRTH           "homeassistant/status"
+#define TOPIC_MAX                80
 
-// Home Assistant MQTT Discovery topics
-#define DISCOVERY_SPELL_EVENT    "homeassistant/event/" DEVICE_ID "/spell/config"
-#define DISCOVERY_BATTERY        "homeassistant/sensor/" DEVICE_ID "/battery/config"
-#define DISCOVERY_RSSI           "homeassistant/sensor/" DEVICE_ID "/rssi/config"
+// Per-device topics wand/<device_id>/..., built once at start.
+static char s_topic_spell[TOPIC_MAX];
+static char s_topic_battery[TOPIC_MAX];
+static char s_topic_status[TOPIC_MAX];
+static char s_topic_diag[TOPIC_MAX];
+static char s_topic_cmd[TOPIC_MAX];
 
-// Power-optimized status interval (5 minutes max while continuously awake;
-// battery & RSSI are also sent once on wake and piggybacked with spells)
+// Command payloads (Home Assistant button entities publish these to wand/<id>/cmd)
+#define CMD_CALIBRATE            "calibrate"
+#define CMD_WIFI_SETUP           "wifi_setup"
+
+// Battery and diagnostics are sent on connect, after spells and on notable
+// Wi-Fi events; this period is only the fallback while continuously awake.
 #define STATUS_PERIOD_MS         (5 * 60 * 1000)
+// Bursts of Wi-Fi events (a roam, a repair) collapse into one diagnostics publish.
+#define DIAG_MIN_INTERVAL_MS     2000
 #define LOW_BATTERY_THRESH_PCT   15
+
+#define HA_NVS_NAMESPACE         "wand_ha"
+#define HA_NVS_DISC_HASH         "disc_hash"
+#define HA_NVS_DISC_ID           "disc_id"   // Device ID the retained discovery was published for
 
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static EventGroupHandle_t s_mqtt_events = NULL;
 static volatile int s_last_qos1_msg_id = -1;
 
-// =========================================================================
-// Battery Reader (OMGS3 MAX17048G+T10 I2C Fuel Gauge on IO8/IO9)
-// =========================================================================
-static int read_battery_percent(void)
+// Wakes ha_task out of its queue wait. The task blocks on g_gesture_queue, so a
+// GESTURE_NONE "sentinel" event is the cheapest wakeup that needs no polling.
+static void ha_wake(void)
 {
-    int pct = battery_fg_read_percent();
-    if (pct < 0)
-    {
-        // Fuel gauge unavailable (e.g., bench testing without OMGS3); report -1 so callers can handle gracefully
-        return -1;
-    }
-    return pct;
+    if (!g_gesture_queue)
+        return;
+    GestureEvent sentinel = {};
+    sentinel.gesture = GESTURE_NONE;
+    xQueueSend(g_gesture_queue, &sentinel, 0); // Full queue: the task is awake anyway
 }
 
 // =========================================================================
-// MQTT Discovery Publishing (Uses HA `event` entity for repeat-safe spells)
+// Home Assistant MQTT Discovery
 // =========================================================================
-static void publish_discovery(void)
+// Discovery is retained on the broker, so it is only re-sent when its content
+// changes (hash kept in NVS, e.g. after a firmware update) or when Home Assistant
+// announces a restart. Most wakes then publish nothing but state.
+
+// "device" block shared by every entity (built from the settings at start).
+static char s_device_block[256];
+
+static void build_identity(void)
+{
+    const wand_settings_t *cfg = wand_settings_get();
+    snprintf(s_topic_spell, sizeof(s_topic_spell), "wand/%s/spell", cfg->device_id);
+    snprintf(s_topic_battery, sizeof(s_topic_battery), "wand/%s/battery", cfg->device_id);
+    snprintf(s_topic_status, sizeof(s_topic_status), "wand/%s/status", cfg->device_id);
+    snprintf(s_topic_diag, sizeof(s_topic_diag), "wand/%s/diag", cfg->device_id);
+    snprintf(s_topic_cmd, sizeof(s_topic_cmd), "wand/%s/cmd", cfg->device_id);
+    // device_name passed sr_valid_text (no quotes/backslashes), so it is JSON-safe.
+    snprintf(s_device_block, sizeof(s_device_block),
+             "\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\",\"manufacturer\":\"" DEVICE_MANUF "\","
+             "\"model\":\"" DEVICE_MODEL "\",\"sw_version\":\"" DEVICE_SW "\"}",
+             cfg->device_id, cfg->device_name);
+}
+
+// One diagnostic entity read out of the wand/<id>/diag JSON.
+typedef struct
+{
+    const char *component;   // "sensor" or "binary_sensor"
+    const char *key;         // JSON key in the diag payload, and unique-ID suffix
+    const char *name;
+    const char *unit;        // NULL if none
+    const char *dev_class;   // NULL if none
+    const char *state_class; // NULL if none
+    const char *icon;        // NULL if none
+} diag_entity_t;
+
+static const diag_entity_t DIAG_ENTITIES[] = {
+    // Wi-Fi
+    {"sensor", "rssi", "WiFi RSSI", "dBm", "signal_strength", "measurement", NULL},
+    {"sensor", "wifi_state", "WiFi state", NULL, NULL, NULL, "mdi:wifi-cog"},
+    {"sensor", "bssid", "WiFi access point", NULL, NULL, NULL, "mdi:access-point"},
+    {"sensor", "channel", "WiFi channel", NULL, NULL, NULL, "mdi:wifi"},
+    {"sensor", "ip", "IP address", NULL, NULL, NULL, "mdi:ip-network"},
+    {"sensor", "connect_ms", "WiFi connect time", "ms", "duration", "measurement", NULL},
+    {"sensor", "reconnects", "WiFi reconnects", NULL, NULL, "total_increasing", "mdi:wifi-refresh"},
+    {"sensor", "roams", "WiFi roams", NULL, NULL, "total_increasing", "mdi:wifi-arrow-left-right"},
+    {"sensor", "wifi_restarts", "WiFi driver restarts", NULL, NULL, "total_increasing", "mdi:restart-alert"},
+    {"sensor", "last_disc", "WiFi last disconnect", NULL, NULL, NULL, "mdi:wifi-off"},
+    {"binary_sensor", "rebooted_for_repair", "Rebooted to repair WiFi", NULL, "problem", NULL, NULL},
+    // Power
+    {"sensor", "voltage", "Battery voltage", "V", "voltage", "measurement", NULL},
+    {"sensor", "charge_rate", "Battery charge rate", "%/h", NULL, "measurement", "mdi:battery-sync"},
+    {"binary_sensor", "charging", "USB power", NULL, "plug", NULL, NULL},
+    // System
+    {"sensor", "uptime_s", "Uptime", "s", "duration", "measurement", NULL},
+    {"sensor", "boots", "Boots", NULL, NULL, "total_increasing", "mdi:power"},
+    {"sensor", "wakes", "Wakes", NULL, NULL, "total_increasing", "mdi:sleep-off"},
+    {"sensor", "reset_reason", "Last reset reason", NULL, NULL, NULL, "mdi:restart"},
+    {"sensor", "min_free_heap", "Minimum free heap", "B", "data_size", "measurement", NULL},
+    {"sensor", "led_driver", "LED driver", NULL, NULL, NULL, "mdi:led-on"},
+    // IMU and spells
+    {"sensor", "imu", "IMU", NULL, NULL, NULL, "mdi:axis-arrow-info"},
+    {"sensor", "imu_accuracy", "IMU accuracy", NULL, NULL, "measurement", "mdi:axis-arrow"},
+    {"sensor", "imu_errors", "IMU report timeouts", NULL, NULL, "total_increasing", "mdi:alert"},
+    {"sensor", "cal_result", "IMU calibration", NULL, NULL, NULL, "mdi:compass-outline"},
+    {"sensor", "spells_cast", "Spells cast", NULL, NULL, "total_increasing", "mdi:auto-fix"},
+    {"sensor", "spells_rejected", "Spells rejected", NULL, NULL, "total_increasing", "mdi:close-circle-outline"},
+};
+
+typedef struct
+{
+    const char *key;
+    const char *name;
+    const char *payload;
+    const char *icon;
+} button_entity_t;
+
+static const button_entity_t BUTTONS[] = {
+    {"calibrate", "Calibrate IMU", CMD_CALIBRATE, "mdi:compass-outline"},
+    {"wifi_setup", "Start WiFi setup", CMD_WIFI_SETUP, "mdi:wifi-cog"},
+};
+
+typedef void (*discovery_sink_t)(const char *topic, const char *payload, void *ctx);
+
+// Builds every discovery message for device ID `id` and hands each to sink
+// (hash, publish, or remove for a previous ID).
+static void build_discovery(const char *id, discovery_sink_t sink, void *ctx)
+{
+    static char topic[128];
+    static char payload[1024];
+    char base[TOPIC_MAX];
+    snprintf(base, sizeof(base), "wand/%s", id);
+
+    // Spell event entity: an HA "event" fires automations even when the same spell repeats.
+    snprintf(topic, sizeof(topic), "homeassistant/event/%s/spell/config", id);
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Spell\",\"state_topic\":\"%s/spell\","
+             "\"json_attributes_topic\":\"%s/spell\","
+             "\"event_types\":[\"lumos\",\"nox\",\"avada_kedavra\",\"arresto_momentum\","
+             "\"aparecium\",\"expecto_patronum\",\"wingardium_leviosa\","
+             "\"expelliarmus\",\"riddikulus\",\"morsmorde\"],"
+             "\"unique_id\":\"%s_spell\",\"icon\":\"mdi:auto-fix\",%s}",
+             base, base, id, s_device_block);
+    sink(topic, payload, ctx);
+
+    // Battery percentage has its own retained topic (the main battery entity).
+    snprintf(topic, sizeof(topic), "homeassistant/sensor/%s/battery/config", id);
+    snprintf(payload, sizeof(payload),
+             "{\"name\":\"Battery\",\"state_topic\":\"%s/battery\","
+             "\"unit_of_measurement\":\"%%\",\"device_class\":\"battery\","
+             "\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\","
+             "\"unique_id\":\"%s_battery\",%s}",
+             base, id, s_device_block);
+    sink(topic, payload, ctx);
+
+    for (size_t i = 0; i < sizeof(DIAG_ENTITIES) / sizeof(DIAG_ENTITIES[0]); i++)
+    {
+        const diag_entity_t *e = &DIAG_ENTITIES[i];
+        bool binary = strcmp(e->component, "binary_sensor") == 0;
+        char tmpl[96];
+        if (binary)
+            snprintf(tmpl, sizeof(tmpl), "{{ 'ON' if value_json.%s else 'OFF' }}", e->key);
+        else
+            snprintf(tmpl, sizeof(tmpl), "{{ value_json.%s }}", e->key);
+
+        char extra[192] = "";
+        size_t off = 0;
+        if (e->unit)
+            off += snprintf(extra + off, sizeof(extra) - off, "\"unit_of_measurement\":\"%s\",", e->unit);
+        if (e->dev_class)
+            off += snprintf(extra + off, sizeof(extra) - off, "\"device_class\":\"%s\",", e->dev_class);
+        if (e->state_class)
+            off += snprintf(extra + off, sizeof(extra) - off, "\"state_class\":\"%s\",", e->state_class);
+        if (e->icon)
+            off += snprintf(extra + off, sizeof(extra) - off, "\"icon\":\"%s\",", e->icon);
+
+        snprintf(topic, sizeof(topic), "homeassistant/%s/%s/%s/config", e->component, id, e->key);
+        snprintf(payload, sizeof(payload),
+                 "{\"name\":\"%s\",\"state_topic\":\"%s/diag\",\"value_template\":\"%s\","
+                 "%s\"entity_category\":\"diagnostic\",\"unique_id\":\"%s_%s\",%s}",
+                 e->name, base, tmpl, extra, id, e->key, s_device_block);
+        sink(topic, payload, ctx);
+    }
+
+    // Buttons. QoS 1 + the wand's persistent MQTT session means a press while the
+    // wand sleeps is delivered when it next wakes. Never retained, so a press
+    // runs once.
+    for (size_t i = 0; i < sizeof(BUTTONS) / sizeof(BUTTONS[0]); i++)
+    {
+        const button_entity_t *b = &BUTTONS[i];
+        snprintf(topic, sizeof(topic), "homeassistant/button/%s/%s/config", id, b->key);
+        snprintf(payload, sizeof(payload),
+                 "{\"name\":\"%s\",\"command_topic\":\"%s/cmd\",\"payload_press\":\"%s\","
+                 "\"qos\":1,\"retain\":false,\"entity_category\":\"config\",\"icon\":\"%s\","
+                 "\"unique_id\":\"%s_%s\",%s}",
+                 b->name, base, b->payload, b->icon, id, b->key, s_device_block);
+        sink(topic, payload, ctx);
+    }
+}
+
+// FNV-1a over every topic and payload: detects any change to the discovery set.
+static void fnv1a(uint32_t *h, const char *s)
+{
+    for (; *s; s++)
+        *h = (*h ^ (uint8_t)*s) * 16777619u;
+}
+
+static void hash_sink(const char *topic, const char *payload, void *ctx)
+{
+    uint32_t *h = (uint32_t *)ctx;
+    fnv1a(h, topic);
+    fnv1a(h, payload);
+}
+
+static void publish_sink(const char *topic, const char *payload, void *ctx)
+{
+    (void)ctx;
+    esp_mqtt_client_publish(s_mqtt_client, topic, payload, 0, 1, true);
+}
+
+// An empty retained message deletes a retained topic, and for a discovery
+// topic it also deletes the Home Assistant entity.
+static void remove_sink(const char *topic, const char *payload, void *ctx)
+{
+    (void)payload;
+    (void)ctx;
+    esp_mqtt_client_publish(s_mqtt_client, topic, "", 0, 1, true);
+}
+
+// After the device ID was changed in the setup portal, removes the entities and
+// retained state published under the old ID so Home Assistant isn't left with
+// a stale copy of the wand.
+static void remove_old_identity(const char *old_id)
+{
+    ESP_LOGI(TAG, "Device ID changed from '%s'; removing its Home Assistant entities", old_id);
+    build_discovery(old_id, remove_sink, NULL);
+    static const char *const STATE[] = {"battery", "diag", "status"};
+    char topic[TOPIC_MAX];
+    for (size_t i = 0; i < sizeof(STATE) / sizeof(STATE[0]); i++)
+    {
+        snprintf(topic, sizeof(topic), "wand/%s/%s", old_id, STATE[i]);
+        esp_mqtt_client_publish(s_mqtt_client, topic, "", 0, 1, true);
+    }
+}
+
+static void publish_discovery_if_needed(bool force)
 {
     if (!s_mqtt_client)
         return;
+    const char *id = wand_settings_get()->device_id;
 
-    // Large static buffer off task stack (accommodates full 10-spell event_types array)
-    static char payload[1536];
+    uint32_t stored_hash = 0;
+    char stored_id[33] = "";
+    nvs_handle_t nvs;
+    if (nvs_open(HA_NVS_NAMESPACE, NVS_READONLY, &nvs) == ESP_OK)
+    {
+        size_t len = sizeof(stored_id);
+        nvs_get_u32(nvs, HA_NVS_DISC_HASH, &stored_hash);
+        if (nvs_get_str(nvs, HA_NVS_DISC_ID, stored_id, &len) != ESP_OK)
+            stored_id[0] = '\0';
+        nvs_close(nvs);
+    }
 
-    static const char *DEVICE_BLOCK =
-        "\"device\":{"
-        "\"identifiers\":[\"" DEVICE_ID "\"],"
-        "\"name\":\"" DEVICE_NAME "\","
-        "\"manufacturer\":\"" DEVICE_MANUF "\","
-        "\"model\":\"" DEVICE_MODEL "\","
-        "\"sw_version\":\"" DEVICE_SW "\""
-        "}";
+    uint32_t hash = 2166136261u;
+    build_discovery(id, hash_sink, &hash);
+    if (!force && hash == stored_hash)
+    {
+        ESP_LOGD(TAG, "Discovery unchanged; not re-sent");
+        return;
+    }
 
-    // 1. Spell Event entity (triggers HA automations even when the same spell is cast twice)
-    snprintf(payload, sizeof(payload),
-             "{"
-             "\"name\":\"Spell\","
-             "\"state_topic\":\"%s\","
-             "\"json_attributes_topic\":\"%s\","
-             "\"event_types\":["
-             "\"lumos\",\"nox\",\"avada_kedavra\",\"arresto_momentum\","
-             "\"aparecium\",\"expecto_patronum\",\"wingardium_leviosa\","
-             "\"expelliarmus\",\"riddikulus\",\"morsmorde\""
-             "],"
-             "\"unique_id\":\"" DEVICE_ID "_spell\","
-             "\"icon\":\"mdi:auto-fix\","
-             "%s"
-             "}",
-             TOPIC_SPELL_EVENT, TOPIC_SPELL_EVENT, DEVICE_BLOCK);
-    esp_mqtt_client_publish(s_mqtt_client, DISCOVERY_SPELL_EVENT, payload, 0, 1, true);
+    if (stored_id[0] && strcmp(stored_id, id) != 0)
+        remove_old_identity(stored_id);
 
-    // 2. Battery sensor
-    snprintf(payload, sizeof(payload),
-             "{"
-             "\"name\":\"Battery\","
-             "\"state_topic\":\"%s\","
-             "\"unit_of_measurement\":\"%%\","
-             "\"device_class\":\"battery\","
-             "\"state_class\":\"measurement\","
-             "\"entity_category\":\"diagnostic\","
-             "\"unique_id\":\"" DEVICE_ID "_battery\","
-             "%s"
-             "}",
-             TOPIC_BATTERY, DEVICE_BLOCK);
-    esp_mqtt_client_publish(s_mqtt_client, DISCOVERY_BATTERY, payload, 0, 1, true);
-
-    // 3. Wi-Fi RSSI sensor
-    snprintf(payload, sizeof(payload),
-             "{"
-             "\"name\":\"WiFi RSSI\","
-             "\"state_topic\":\"%s\","
-             "\"unit_of_measurement\":\"dBm\","
-             "\"device_class\":\"signal_strength\","
-             "\"state_class\":\"measurement\","
-             "\"entity_category\":\"diagnostic\","
-             "\"unique_id\":\"" DEVICE_ID "_rssi\","
-             "%s"
-             "}",
-             TOPIC_RSSI, DEVICE_BLOCK);
-    esp_mqtt_client_publish(s_mqtt_client, DISCOVERY_RSSI, payload, 0, 1, true);
-
-    ESP_LOGI(TAG, "Published Home Assistant MQTT Discovery payloads");
+    build_discovery(id, publish_sink, NULL);
+    if (nvs_open(HA_NVS_NAMESPACE, NVS_READWRITE, &nvs) == ESP_OK)
+    {
+        if (nvs_set_u32(nvs, HA_NVS_DISC_HASH, hash) == ESP_OK && nvs_set_str(nvs, HA_NVS_DISC_ID, id) == ESP_OK)
+            nvs_commit(nvs);
+        nvs_close(nvs);
+    }
+    ESP_LOGI(TAG, "Published Home Assistant discovery (%s)", force ? "HA restarted" : "content changed");
 }
 
+// =========================================================================
+// State publishing
+// =========================================================================
+static int publish_battery(void)
+{
+    int battery = battery_fg_read_percent();
+    if (battery < 0)
+        return -1; // No fuel gauge (bench board)
+
+    char buf[12];
+    snprintf(buf, sizeof(buf), "%d", battery);
+    xEventGroupClearBits(s_mqtt_events, MQTT_PUBLISHED_BIT);
+    int msg_id = esp_mqtt_client_publish(s_mqtt_client, s_topic_battery, buf, 0, 1, true);
+    if (msg_id > 0)
+        s_last_qos1_msg_id = msg_id;
+
+    if (battery <= LOW_BATTERY_THRESH_PCT && !battery_fg_is_vbus_present())
+        led_status_flash(WAND_LED_LOW_BATTERY, 900);
+    return msg_id;
+}
+
+// One retained JSON document feeds every diagnostic entity, so a refresh costs
+// one MQTT message, and Home Assistant shows the last values while the wand sleeps.
+static int publish_diag(void)
+{
+    wifi_mgr_stats_t w;
+    wifi_mgr_get_stats(&w);
+    wand_stats_t st;
+    wand_stats_get(&st);
+    gesture_diag_t g;
+    gesture_task_get_diag(&g);
+
+    float volts = battery_fg_read_voltage();
+    float crate = battery_fg_read_charge_rate();
+    char volts_str[12], crate_str[12];
+    if (volts > 0.0f)
+        snprintf(volts_str, sizeof(volts_str), "%.3f", volts);
+    else
+        snprintf(volts_str, sizeof(volts_str), "null");
+    if (!isnan(crate))
+        snprintf(crate_str, sizeof(crate_str), "%.1f", crate);
+    else
+        snprintf(crate_str, sizeof(crate_str), "null");
+
+    uint32_t restarts = w.repairs[WP_RUNG_WIFI_RESTART] + w.repairs[WP_RUNG_DRIVER_REINIT] +
+                        w.repairs[WP_RUNG_REBOOT];
+    char imu_acc[12];
+    if (g.imu_accuracy >= 0)
+        snprintf(imu_acc, sizeof(imu_acc), "%d", g.imu_accuracy);
+    else
+        snprintf(imu_acc, sizeof(imu_acc), "null");
+
+    static char payload[1024];
+    snprintf(payload, sizeof(payload),
+             "{\"rssi\":%d,\"wifi_state\":\"%s\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
+             "\"channel\":%u,\"ip\":\"%s\",\"connect_ms\":%" PRIu32 ",\"reconnects\":%" PRIu32 ","
+             "\"roams\":%" PRIu32 ",\"wifi_restarts\":%" PRIu32 ",\"last_disc\":\"%s\","
+             "\"rebooted_for_repair\":%s,"
+             "\"voltage\":%s,\"charge_rate\":%s,\"charging\":%s,"
+             "\"uptime_s\":%" PRIu32 ",\"boots\":%" PRIu32 ",\"wakes\":%" PRIu32 ","
+             "\"reset_reason\":\"%s\",\"min_free_heap\":%" PRIu32 ",\"led_driver\":\"%s\","
+             "\"imu\":\"%s\",\"imu_accuracy\":%s,\"imu_errors\":%" PRIu32 ",\"cal_result\":\"%s\","
+             "\"spells_cast\":%" PRIu32 ",\"spells_rejected\":%" PRIu32 "}",
+             (int)w.rssi, w.state ? w.state : "unknown",
+             w.bssid[0], w.bssid[1], w.bssid[2], w.bssid[3], w.bssid[4], w.bssid[5],
+             (unsigned)w.channel, w.ip, w.connect_ms_last, w.reconnects,
+             w.roams, restarts, w.last_disc_reason_str ? w.last_disc_reason_str : "none",
+             w.rebooted_for_repair ? "true" : "false",
+             volts_str, crate_str, battery_fg_is_vbus_present() ? "true" : "false",
+             (uint32_t)(esp_timer_get_time() / 1000000LL), st.boots, st.wakes,
+             wand_stats_reset_reason_str(), (uint32_t)esp_get_minimum_free_heap_size(),
+             led_status_hw_state(),
+             g.imu_state, imu_acc, g.imu_timeouts, wand_stats_cal_result_str(st.cal_result),
+             st.spells_cast, st.spells_rejected);
+
+    xEventGroupClearBits(s_mqtt_events, MQTT_PUBLISHED_BIT);
+    int msg_id = esp_mqtt_client_publish(s_mqtt_client, s_topic_diag, payload, 0, 1, true);
+    if (msg_id > 0)
+        s_last_qos1_msg_id = msg_id;
+    return msg_id;
+}
+
+// Battery + diagnostics. Returns the last QoS 1 message id (for the sleep flush).
 static int publish_status(void)
 {
     if (!s_mqtt_client || !(xEventGroupGetBits(s_mqtt_events) & MQTT_CONNECTED_BIT))
         return -1;
-
-    int battery = read_battery_percent();
-    int rssi = wifi_mgr_get_rssi();
-    int msg_id = -1;
-
-    char buf[16];
-    if (battery >= 0)
-    {
-        snprintf(buf, sizeof(buf), "%d", battery);
-        xEventGroupClearBits(s_mqtt_events, MQTT_PUBLISHED_BIT);
-        msg_id = esp_mqtt_client_publish(s_mqtt_client, TOPIC_BATTERY, buf, 0, 1, true);
-        if (msg_id > 0)
-            s_last_qos1_msg_id = msg_id;
-
-        if (battery <= LOW_BATTERY_THRESH_PCT && !battery_fg_is_vbus_present())
-        {
-            led_status_flash(WAND_LED_LOW_BATTERY, 900);
-        }
-    }
-
-    snprintf(buf, sizeof(buf), "%d", rssi);
-    esp_mqtt_client_publish(s_mqtt_client, TOPIC_RSSI, buf, 0, 0, false);
-
-    return msg_id;
+    xEventGroupClearBits(s_mqtt_events, DIAG_DIRTY_BIT);
+    publish_battery();
+    return publish_diag();
 }
 
 static int ha_send_gesture(const GestureEvent *ev)
@@ -176,7 +428,7 @@ static int ha_send_gesture(const GestureEvent *ev)
     if (!ev || ev->gesture == GESTURE_NONE || ev->gesture >= GESTURE_COUNT)
         return -1;
 
-    // Wait briefly if MQTT is still finishing fast wake reconnect while spell was drawn
+    // The spell may have been drawn while MQTT was still reconnecting after a wake.
     if (!(xEventGroupGetBits(s_mqtt_events) & MQTT_CONNECTED_BIT))
     {
         ESP_LOGI(TAG, "Waiting briefly for MQTT connection before sending spell...");
@@ -192,7 +444,7 @@ static int ha_send_gesture(const GestureEvent *ev)
     }
 
     const char *spell_name = gesture_type_to_string(ev->gesture);
-    int battery = read_battery_percent();
+    int battery = battery_fg_read_percent();
     int rssi = wifi_mgr_get_rssi();
 
     char payload[192];
@@ -210,7 +462,7 @@ static int ha_send_gesture(const GestureEvent *ev)
     }
 
     xEventGroupClearBits(s_mqtt_events, MQTT_PUBLISHED_BIT);
-    int msg_id = esp_mqtt_client_publish(s_mqtt_client, TOPIC_SPELL_EVENT, payload, 0, 1, false);
+    int msg_id = esp_mqtt_client_publish(s_mqtt_client, s_topic_spell, payload, 0, 1, false);
     if (msg_id >= 0)
     {
         if (msg_id > 0)
@@ -218,6 +470,8 @@ static int ha_send_gesture(const GestureEvent *ev)
         ESP_LOGI(TAG, "Dispatched HA spell event: %s (conf=%.2f, margin=%.2f)",
                  spell_name, ev->confidence, ev->margin);
         led_status_flash(WAND_LED_SPELL_OK, 500);
+        haptic_pulse(0); // CONFIG_WAND_HAPTIC_PULSE_MS
+        wand_stats_spell_cast();
     }
     else
     {
@@ -228,22 +482,57 @@ static int ha_send_gesture(const GestureEvent *ev)
 }
 
 // =========================================================================
-// MQTT Event Handler
+// MQTT Event Handler (runs in the MQTT client task)
 // =========================================================================
+static bool topic_is(const esp_mqtt_event_handle_t event, const char *topic)
+{
+    return event->topic_len == (int)strlen(topic) && strncmp(event->topic, topic, event->topic_len) == 0;
+}
+
+static bool data_is(const esp_mqtt_event_handle_t event, const char *text)
+{
+    return event->data_len == (int)strlen(text) && strncmp(event->data, text, event->data_len) == 0;
+}
+
+static void handle_command(const esp_mqtt_event_handle_t event)
+{
+    // Both actions only set a request flag / post an event, so they are safe here.
+    if (data_is(event, CMD_CALIBRATE))
+    {
+        ESP_LOGI(TAG, "Home Assistant: calibrate IMU");
+        gesture_task_request_calibration();
+    }
+    else if (data_is(event, CMD_WIFI_SETUP))
+    {
+        ESP_LOGI(TAG, "Home Assistant: open Wi-Fi setup portal");
+        wifi_mgr_request_portal();
+    }
+    else
+    {
+        ESP_LOGW(TAG, "Unknown command '%.*s'", event->data_len, event->data);
+    }
+}
+
 static void mqtt_event_handler(void *handler_args,
                                esp_event_base_t base,
                                int32_t event_id,
                                void *event_data)
 {
+    (void)handler_args;
+    (void)base;
     esp_mqtt_event_handle_t event = (esp_mqtt_event_handle_t)event_data;
 
     switch (event_id)
     {
     case MQTT_EVENT_CONNECTED:
-        ESP_LOGI(TAG, "MQTT connected");
-        xEventGroupSetBits(s_mqtt_events, MQTT_CONNECTED_BIT | MQTT_DISCOVERY_NEEDED);
-        esp_mqtt_client_publish(s_mqtt_client, TOPIC_AVAILABILITY, "online", 0, 1, true);
+        ESP_LOGI(TAG, "MQTT connected (session %s)", event->session_present ? "resumed" : "new");
+        xEventGroupSetBits(s_mqtt_events, MQTT_CONNECTED_BIT | MQTT_DISCOVERY_NEEDED | DIAG_DIRTY_BIT);
+        esp_mqtt_client_publish(s_mqtt_client, s_topic_status, "online", 0, 1, true);
+        // Subscriptions survive in a resumed session; re-subscribing is harmless and
+        // covers a broker that lost the session.
         esp_mqtt_client_subscribe(s_mqtt_client, TOPIC_HA_BIRTH, 0);
+        esp_mqtt_client_subscribe(s_mqtt_client, s_topic_cmd, 1);
+        ha_wake();
         break;
 
     case MQTT_EVENT_DISCONNECTED:
@@ -253,20 +542,19 @@ static void mqtt_event_handler(void *handler_args,
 
     case MQTT_EVENT_PUBLISHED:
         if (event->msg_id == s_last_qos1_msg_id)
-        {
             xEventGroupSetBits(s_mqtt_events, MQTT_PUBLISHED_BIT);
-        }
         break;
 
     case MQTT_EVENT_DATA:
-        // Re-publish discovery automatically whenever Home Assistant restarts
-        if (event->topic_len == (int)strlen(TOPIC_HA_BIRTH) &&
-            strncmp(event->topic, TOPIC_HA_BIRTH, event->topic_len) == 0 &&
-            event->data_len >= 6 &&
-            strncmp(event->data, "online", 6) == 0)
+        if (topic_is(event, TOPIC_HA_BIRTH) && data_is(event, "online"))
         {
-            ESP_LOGI(TAG, "Home Assistant birth message received -> scheduling discovery republish");
-            xEventGroupSetBits(s_mqtt_events, MQTT_DISCOVERY_NEEDED);
+            ESP_LOGI(TAG, "Home Assistant restarted -> re-sending discovery");
+            xEventGroupSetBits(s_mqtt_events, MQTT_DISCOVERY_FORCE | DIAG_DIRTY_BIT);
+            ha_wake();
+        }
+        else if (topic_is(event, s_topic_cmd))
+        {
+            handle_command(event);
         }
         break;
 
@@ -281,39 +569,33 @@ static void mqtt_event_handler(void *handler_args,
 
 static void mqtt_init(void)
 {
-    static char broker_uri[128];
-    static char mqtt_user[64];
-    static char mqtt_pass[64];
-
-    wifi_mgr_get_mqtt_uri(broker_uri, sizeof(broker_uri));
-    wifi_mgr_get_mqtt_credentials(mqtt_user, sizeof(mqtt_user), mqtt_pass, sizeof(mqtt_pass));
-    ESP_LOGI(TAG, "Initializing MQTT client -> %s (auth=%s)",
-             broker_uri, mqtt_user[0] ? "yes" : "anonymous");
+    const wand_settings_t *ws = wand_settings_get();
+    ESP_LOGI(TAG, "Initializing MQTT client -> %s (auth=%s, id=%s)",
+             ws->mqtt_uri, ws->mqtt_user[0] ? "yes" : "anonymous", ws->device_id);
 
     esp_mqtt_client_config_t cfg = {};
-    cfg.broker.address.uri = broker_uri;
+    cfg.broker.address.uri = ws->mqtt_uri;
+    // Fixed client ID + persistent session: the broker keeps the command
+    // subscription and queues QoS 1 button presses while the wand sleeps.
+    cfg.credentials.client_id = ws->device_id;
+    cfg.session.disable_clean_session = true;
     cfg.session.keepalive = 120; // Longer keepalive reduces radio wakeups
-    cfg.session.last_will.topic = TOPIC_AVAILABILITY;
+    cfg.session.last_will.topic = s_topic_status;
     cfg.session.last_will.msg = "offline";
     cfg.session.last_will.qos = 1;
     cfg.session.last_will.retain = true;
 
-    if (mqtt_user[0] != '\0')
+    if (ws->mqtt_user[0] != '\0')
     {
-        cfg.credentials.username = mqtt_user;
-        cfg.credentials.authentication.password = mqtt_pass;
+        cfg.credentials.username = ws->mqtt_user;
+        cfg.credentials.authentication.password = ws->mqtt_pass;
     }
 
     s_mqtt_client = esp_mqtt_client_init(&cfg);
     configASSERT(s_mqtt_client != NULL);
 
-    // Register event handler BEFORE starting client (fixes boot-loop double-start bug)
-    ESP_ERROR_CHECK(esp_mqtt_client_register_event(
-        s_mqtt_client,
-        MQTT_EVENT_ANY,
-        mqtt_event_handler,
-        NULL));
-
+    // Handler registered before start so the first CONNECTED event is not missed
+    ESP_ERROR_CHECK(esp_mqtt_client_register_event(s_mqtt_client, MQTT_EVENT_ANY, mqtt_event_handler, NULL));
     ESP_ERROR_CHECK(esp_mqtt_client_start(s_mqtt_client));
 }
 
@@ -321,24 +603,20 @@ static void perform_sleep_shutdown_in_owner_task(void)
 {
     if (s_mqtt_client)
     {
-        // Drain any queued spell events on the owning Core 0 task
+        // Send any spells still queued, then a final status, before the radio goes off
         GestureEvent ev;
         while (xQueueReceive(g_gesture_queue, &ev, 0) == pdTRUE)
         {
             int msg_id = ha_send_gesture(&ev);
             if (msg_id > 0)
-            {
                 xEventGroupWaitBits(s_mqtt_events, MQTT_PUBLISHED_BIT, pdTRUE, pdTRUE, pdMS_TO_TICKS(400));
-            }
         }
 
         if (xEventGroupGetBits(s_mqtt_events) & MQTT_CONNECTED_BIT)
         {
             int msg_id = publish_status();
             if (msg_id > 0)
-            {
                 xEventGroupWaitBits(s_mqtt_events, MQTT_PUBLISHED_BIT, pdTRUE, pdTRUE, pdMS_TO_TICKS(400));
-            }
         }
 
         esp_mqtt_client_disconnect(s_mqtt_client);
@@ -351,9 +629,13 @@ static void perform_sleep_shutdown_in_owner_task(void)
 // =========================================================================
 // Main HA Task
 // =========================================================================
+// Event-driven: blocks on g_gesture_queue until a spell, a wakeup sentinel
+// (MQTT connect, HA restart, diagnostics change, sleep request) or the next
+// fallback status time, so it adds no periodic wakeups to light sleep.
 static void ha_task(void *arg)
 {
-    ESP_LOGI(TAG, "Entering ha_task; initializing fuel gauge & waiting for Wi-Fi IP...");
+    (void)arg;
+    ESP_LOGI(TAG, "Entering ha_task; waiting for Wi-Fi IP...");
     battery_fg_init();
 
     while (!wifi_mgr_wait_connected(pdMS_TO_TICKS(500)))
@@ -370,6 +652,8 @@ static void ha_task(void *arg)
 
     GestureEvent ev;
     TickType_t last_status_tick = xTaskGetTickCount();
+    TickType_t last_diag_tick = 0;
+    bool diag_ever = false;
 
     for (;;)
     {
@@ -377,37 +661,59 @@ static void ha_task(void *arg)
         if (bits & MQTT_SLEEP_REQ_BIT)
         {
             perform_sleep_shutdown_in_owner_task();
-            // Sleep shutdown completed; halt until MCU resets out of deep sleep
-            // (or if sleep is aborted, gesture_task will call esp_restart() / resume).
+            // Halt until deep sleep resets the chip (an aborted sleep restarts it).
             for (;;)
                 vTaskDelay(pdMS_TO_TICKS(1000));
         }
 
-        // Publish discovery + wake status once connected (and on HA restarts)
-        if ((bits & MQTT_CONNECTED_BIT) && (bits & MQTT_DISCOVERY_NEEDED))
+        TickType_t now = xTaskGetTickCount();
+        TickType_t wait = pdMS_TO_TICKS(STATUS_PERIOD_MS);
+
+        if (bits & MQTT_CONNECTED_BIT)
         {
-            xEventGroupClearBits(s_mqtt_events, MQTT_DISCOVERY_NEEDED);
-            publish_discovery();
-            publish_status();
-            last_status_tick = xTaskGetTickCount();
+            if (bits & (MQTT_DISCOVERY_NEEDED | MQTT_DISCOVERY_FORCE))
+            {
+                xEventGroupClearBits(s_mqtt_events, MQTT_DISCOVERY_NEEDED | MQTT_DISCOVERY_FORCE);
+                publish_discovery_if_needed((bits & MQTT_DISCOVERY_FORCE) != 0);
+            }
+
+            bool period_due = (now - last_status_tick) >= pdMS_TO_TICKS(STATUS_PERIOD_MS);
+            bool diag_due = (bits & DIAG_DIRTY_BIT) &&
+                            (!diag_ever || (now - last_diag_tick) >= pdMS_TO_TICKS(DIAG_MIN_INTERVAL_MS));
+            if (period_due || diag_due)
+            {
+                publish_status();
+                last_status_tick = last_diag_tick = now;
+                diag_ever = true;
+            }
+            else if (bits & DIAG_DIRTY_BIT)
+            {
+                wait = pdMS_TO_TICKS(DIAG_MIN_INTERVAL_MS) - (now - last_diag_tick);
+            }
+
+            TickType_t to_period = pdMS_TO_TICKS(STATUS_PERIOD_MS) - (xTaskGetTickCount() - last_status_tick);
+            if (to_period < wait)
+                wait = to_period;
+        }
+        else
+        {
+            wait = portMAX_DELAY; // MQTT connect posts a wakeup
         }
 
-        // Low-frequency fallback telemetry (every 5 minutes max while continuously awake)
-        if ((xTaskGetTickCount() - last_status_tick) >= pdMS_TO_TICKS(STATUS_PERIOD_MS))
-        {
-            publish_status();
-            last_status_tick = xTaskGetTickCount();
-        }
-
-        // Wait for recognized spells from inference_task
-        if (xQueueReceive(g_gesture_queue, &ev, pdMS_TO_TICKS(100)) == pdTRUE)
+        if (xQueueReceive(g_gesture_queue, &ev, wait) == pdTRUE && ev.gesture != GESTURE_NONE)
         {
             ha_send_gesture(&ev);
-            // Piggyback battery/RSSI update cleanly
-            publish_status();
-            last_status_tick = xTaskGetTickCount();
+            xEventGroupSetBits(s_mqtt_events, DIAG_DIRTY_BIT); // Battery + spell counter
         }
     }
+}
+
+void ha_task_notify_diag_changed(void)
+{
+    if (!s_mqtt_events)
+        return;
+    xEventGroupSetBits(s_mqtt_events, DIAG_DIRTY_BIT);
+    ha_wake();
 }
 
 void ha_task_prepare_sleep(TickType_t timeout_ticks)
@@ -415,9 +721,10 @@ void ha_task_prepare_sleep(TickType_t timeout_ticks)
     if (!s_mqtt_events)
         return;
 
-    // Request shutdown on Core 0 owner task and wait for QoS-1 flush + clean disconnect
+    // Shutdown runs in ha_task (it owns the MQTT client); wait for its QoS 1 flush.
     xEventGroupClearBits(s_mqtt_events, MQTT_SLEEP_DONE_BIT);
     xEventGroupSetBits(s_mqtt_events, MQTT_SLEEP_REQ_BIT);
+    ha_wake();
     xEventGroupWaitBits(s_mqtt_events, MQTT_SLEEP_DONE_BIT, pdFALSE, pdTRUE, timeout_ticks);
 }
 
@@ -425,13 +732,10 @@ void ha_task_start(void)
 {
     s_mqtt_events = xEventGroupCreate();
     configASSERT(s_mqtt_events != NULL);
+    build_identity();
 
-    xTaskCreatePinnedToCore(
-        ha_task,
-        TAG,
-        HA_TASK_STACK,
-        NULL,
-        HA_TASK_PRIORITY,
-        NULL,
-        HA_TASK_CORE);
+    // Roams, repairs and portal changes refresh the diagnostics.
+    wifi_mgr_set_change_callback(ha_task_notify_diag_changed);
+
+    xTaskCreatePinnedToCore(ha_task, TAG, HA_TASK_STACK, NULL, HA_TASK_PRIORITY, NULL, HA_TASK_CORE);
 }

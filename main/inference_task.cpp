@@ -6,6 +6,7 @@
 #include "queues.h"
 #include "data_types.h"
 #include "led_status.h"
+#include "wand_stats.h"
 #include "model.h"
 
 #include <string.h>
@@ -318,6 +319,7 @@ static void inference_task(void *arg)
             ESP_LOGI(TAG, "Rejected (raw_class=%s, conf=%.3f, margin=%.3f, infer=%.2f ms)",
                      gesture_type_to_string((GestureType)raw_best), top1, margin, infer_us / 1000.0f);
             led_status_flash(WAND_LED_SPELL_REJECT, 450);
+            wand_stats_spell_rejected(); // Rising rejections suggest retraining or recalibrating
         }
     }
 }

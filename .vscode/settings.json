@@ -1,0 +1,11 @@
+{
+    "git.ignoreLimitWarning": true,
+
+    // CMake Tools drives the PC host unit tests only (test/CMakeLists.txt).
+    // The repository root is the ESP-IDF firmware project, built with idf.py;
+    // without this, CMake Tools would try to configure it with MSVC and fail.
+    "cmake.sourceDirectory": "${workspaceFolder}/test",
+    "cmake.buildDirectory": "${workspaceFolder}/build-host",
+    "cmake.generator": "Ninja",
+    "cmake.ctest.testExplorerIntegrationEnabled": true
+}

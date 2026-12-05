@@ -66,7 +66,7 @@ Because the 64×4 arc-length normalizer removes roll, yaw, speed, and vigor vari
    ```cpp
    #define WAND_CAPTURE_MODE 0
    ```
-2. Verify your MQTT broker URI and credentials are configured in the wand's `MagicWand-Setup` Web UI (stored in NVS; persists across flashes unless you run `idf.py erase-flash` or erase the `nvs` partition).
+2. Verify your MQTT broker URI and credentials are configured in the wand's setup portal (`MagicWand-Setup-XXXX`, [Setup §2A](setup_and_configuration.md#a-wi-fi-setup-portal-magicwand-setup-xxxx)) (stored in NVS; persists across flashes unless you run `idf.py erase-flash` or erase the `nvs` partition).
 3. Rebuild and flash:
    ```bash
    idf.py build

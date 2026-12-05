@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "esp_err.h"
+#include "driver/i2c_master.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,8 +31,21 @@ int battery_fg_read_percent(void);
 // Reads cell voltage in volts (78.125 uV / LSB). Returns -1.0f on failure.
 float battery_fg_read_voltage(void);
 
+// Charge (+) or discharge (-) rate in %/hour from the MAX17048 CRATE register,
+// for Home Assistant diagnostics (battery health, standby drain). NAN on failure.
+float battery_fg_read_charge_rate(void);
+
 // Returns true if 5V VBUS (USB charging/power) is detected on OMGS3 IO33.
 bool battery_fg_is_vbus_present(void);
+
+// Returns the shared OMGS3 I2C master bus (IO8/IO9, 10 kOhm onboard pull-ups),
+// initializing it if needed, so other devices (e.g. the LP5813 LED driver) can
+// attach to it. Returns NULL if the bus could not be created.
+i2c_master_bus_handle_t battery_fg_get_i2c_bus(void);
+
+// Forces the MAX17048 into hibernate (HIBRT = 0xFFFF: 3 uA, still fuel-gauging)
+// just before ESP32-S3 deep sleep. battery_fg_init() restores auto-hibernate.
+void battery_fg_prepare_deep_sleep(void);
 
 #ifdef __cplusplus
 }

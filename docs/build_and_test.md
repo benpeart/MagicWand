@@ -4,36 +4,37 @@ Always validate the math and live 2D normalization **before** spending time reco
 
 ---
 
-## 1. Run Host-Side Normalization Unit Tests
+## 1. Run the Host Unit Tests
 
-The host test suite (`test/test_gesture_normalize_host.cpp`) compiles `main/gesture_normalize.cpp` natively on your PC and verifies 13 invariants—including static/dynamic $180^\circ$ shaft roll, yaw/pitch invariance, 350 ms vs. 2000 ms speed/tempo invariance, sweep-vigor scaling, *Lumos* vs. *Nox* separability, and micro-bump rejection.
+The parts of the firmware that don't touch hardware are compiled with your PC's own compiler and tested in seconds, before anything is flashed. `test/CMakeLists.txt` builds four suites and registers them with CTest. All of them treat compiler warnings as errors (`/W4 /WX` with MSVC, `-Wall -Wextra -Werror` with gcc/clang).
 
-From the repository root:
+| Suite | Code under test | What it checks |
+| :--- | :--- | :--- |
+| `gesture_normalize` | `main/gesture_normalize.cpp` | 13 invariants of the 64-point 2D normalizer: static/dynamic 180° shaft roll, yaw/pitch, 350 ms vs 2000 ms tempo, sweep vigor, *Lumos* vs *Nox* separability, micro-bump rejection |
+| `wifi_policy` | `main/wifi_policy.c` | Disconnect-reason classification, known-AP ranking and benching, backoff/jitter bounds, repair ladder, portal and roam decisions (140 checks) |
+| `imu_cal_guide` | `main/imu_cal_guide.c` | Guided calibration: pose capture, drift, rest, accuracy and timeout handling (31 checks) |
+| `settings_rules` | `main/settings_rules.c` | Every setup-portal field rule: device IDs, passwords, MQTT URIs, IPv4 and static-IP sets (87 checks) |
+
+### Windows (Visual Studio 2022 Build Tools / MSVC)
+
+Prerequisites: [setup §1B](setup_and_configuration.md#b-host-compiler-unit-tests).
+
+* **One command** (any PowerShell; it sets up the MSVC environment itself):
+  ```powershell
+  .	estun_host_tests.ps1
+  ```
+  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 4`, and exits non-zero if anything fails.
+* **VS Code:** `Ctrl+Shift+P` → **Tasks: Run Test Task** runs the same script. With the **CMake Tools** extension, `.vscode/settings.json` points it at `test/` (not the ESP-IDF project in the repo root). Select the kit **Visual Studio Build Tools 2022 Release - amd64** once; after that the **Testing** panel lists and runs each suite, and you can set breakpoints in the code under test and debug it with the MSVC debugger.
+
+### Linux / macOS
 
 ```bash
-g++ -std=c++17 -O2 -Wall -Wextra -Werror \
-    -Imain \
-    main/gesture_normalize.cpp \
-    test/test_gesture_normalize_host.cpp \
-    -lm -o build_host_test
-
-./build_host_test
+cmake -S test -B build-host -DCMAKE_BUILD_TYPE=Debug
+cmake --build build-host
+ctest --test-dir build-host --output-on-failure
 ```
 
-Expected output:
-```text
-PASS [yaw_90]: ...
-PASS [static_roll_180]: ...
-PASS [dynamic_roll_180]: ...
-PASS [speed_tempo_invariance]: ...
-PASS [vigor_scale_invariance]: ...
-PASS [lumos_vs_nox]: ...
-PASS [stationary_rejection]: ...
-
-ALL 64x4 2D NORMALIZATION & INVARIANCE TESTS PASSED!
-```
-
-Re-run this test any time you modify `WAND_SHAFT_AXIS_*`, trimming thresholds, or `gesture_normalize.cpp`.
+Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_*`, or the thresholds in their headers. To add a suite, add a `wand_host_test(...)` line to `test/CMakeLists.txt`.
 
 ---
 
@@ -47,7 +48,9 @@ Re-run this test any time you modify `WAND_SHAFT_AXIS_*`, trimming thresholds, o
    idf.py set-target esp32s3
    idf.py build
    ```
-   > **Applying `sdkconfig.defaults` changes:** ESP-IDF ignores edits to `sdkconfig.defaults` while an existing `sdkconfig` is present. Delete `sdkconfig` and re-run `idf.py set-target esp32s3` (or `idf.py fullclean` first if CMake reports a target mismatch).
+   > **New source files:** `main/CMakeLists.txt` collects sources with a glob that CMake evaluates only when it configures, so after adding a file under `main/` run `idf.py reconfigure` (otherwise the link fails with undefined references).
+
+   > **Applying `sdkconfig.defaults` changes:** ESP-IDF ignores edits to `sdkconfig.defaults` for options already present in `sdkconfig`. Either delete `sdkconfig` and re-run `idf.py set-target esp32s3` (or `idf.py fullclean` first if CMake reports a target mismatch), or delete just the affected lines from `sdkconfig` and rebuild. The Wi-Fi/lwIP options added for the Wi-Fi supervisor (`ESP_WIFI_SLP_BEACON_LOST_OPT`, `ESP_WIFI_11KV_SUPPORT`, `ESP_WIFI_11R_SUPPORT`, `LWIP_DHCP_RESTORE_LAST_IP`, `LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP`, `LWIP_IPV6=n`) need this on an existing checkout.
 3. Flash and open the serial monitor (`921600` bps over native USB-Serial/JTAG secondary console):
    ```bash
    idf.py -p COMx flash monitor
@@ -60,7 +63,10 @@ Re-run this test any time you modify `WAND_SHAFT_AXIS_*`, trimming thresholds, o
 * `battery_fg: MAX17048 initialized (ver=0x0012, SOC=...%, V=...V, VBUS=1)` — confirms onboard I2C fuel gauge and USB `VBUS` sense.
 * `gesture_task: BNO08x quaternion valid` — confirms 3 MHz SPI communication with the BNO085 at 100 Hz.
 * `main: ESP-IDF Power Management enabled (DFS 40-160 MHz, light_sleep=0, vbus=1)` — confirms DFS is active while USB `VBUS` safely gates Auto Light-Sleep off (switches to `light_sleep=1, vbus=0` on battery).
-* `wifi:pm start, type: 2` (`li: 3`) and `wifi_mgr: Got IP: ...` — confirms `WIFI_PS_MAX_MODEM` and fast static IP (or DHCP) bring-up.
+* `wand_stats: boots=... wakes=... cal=... reset=...` — persistent counters and the IMU calibration status loaded from NVS.
+* `wifi_sup: Online: <ip> via <bssid> ch <n> (<rssi> dBm) in <ms> ms` — connected; the time is from the start of the attempt to an IP address. With no saved network you'll instead see `Opening setup portal (needed)` and slow blue breathing ([Setup §2A](setup_and_configuration.md#a-wi-fi-setup-portal-magicwand-setup-xxxx)).
+* `wifi:pm start, type: 2` (`li: 3`) — confirms `WIFI_PS_MAX_MODEM` with listen interval 3.
+* First boot of a never-calibrated wand: `IMU has never been calibrated; calibration starts when the wand is picked up and held still` ([Setup §3](setup_and_configuration.md#3-bno085-imu-calibration-guided)).
 * LED transitions from **Waking** fade-in to dim steady **Armed (`IDLE`)** after holding the wand still for ~250 ms.
 
 ---
@@ -69,7 +75,7 @@ Re-run this test any time you modify `WAND_SHAFT_AXIS_*`, trimming thresholds, o
 
 Before recording your dataset, verify that your physical BNO085 mounting axis and normalization produce clean, recognizable 2D spell shapes on your PC.
 
-1. Ensure the wand is flashed with `#define WAND_CAPTURE_MODE 1` and the **Training Capture Server IP** (and port `5000`) is configured in the wand's `MagicWand-Setup` Web UI (`http://192.168.4.1/`).
+1. Ensure the wand is flashed with `#define WAND_CAPTURE_MODE 1` and the **Training Capture Server IP** (and port `5000`) is configured in the wand's setup portal (`MagicWand-Setup-XXXX`, [Setup §2A](setup_and_configuration.md#a-wi-fi-setup-portal-magicwand-setup-xxxx)) (`http://192.168.4.1/`).
 2. Allow TCP port `5000` through your PC's local firewall—and through your router/VLAN firewall if the wand is on a separate IoT VLAN (e.g., `192.168.2.x` → `192.168.1.x:5000`).
 3. Start the real-time visualizer in verification-only mode (no files saved, no prompts):
    ```bash

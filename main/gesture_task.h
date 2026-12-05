@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,9 +36,26 @@ void gesture_task_start(void);
 // Enable or disable automatic ON_TABLE deep sleep (disabled in training capture mode).
 void gesture_task_set_allow_deep_sleep(bool allow);
 
-// Triggers the one-time CEVA/Hillcrest accel+gyro DCD calibration routine on
-// the next IDLE cycle (persists calibration to BNO085 internal flash).
+// Requests the guided accelerometer + gyroscope calibration (Home Assistant
+// "Calibrate IMU" button). It starts as soon as the wand is held still in the
+// hand, and is saved to the BNO085's flash only if the user completed the poses
+// and the sensor reached medium accuracy. The result is kept in wand_stats.
+// See docs/setup_and_configuration.md for the user procedure.
 void gesture_task_request_calibration(void);
+
+// IMU health for Home Assistant diagnostics.
+typedef struct
+{
+    // Whether the BNO085 is usable: "starting" (no valid report yet), "ok",
+    // "stalled" (reports stopped arriving), "not_found" (init failed: missing,
+    // miswired or dead). Shown in Home Assistant so a sensor fault is visible
+    // without a serial cable.
+    const char *imu_state;
+    int8_t imu_accuracy;   // Game Rotation Vector accuracy 0-3 (unreliable..high), -1 unknown
+    uint32_t imu_timeouts; // Times the BNO085 stopped delivering reports since boot
+} gesture_diag_t;
+
+void gesture_task_get_diag(gesture_diag_t *out);
 
 #ifdef __cplusplus
 }

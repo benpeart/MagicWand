@@ -1,0 +1,15 @@
+{
+    "version": "2.0.0",
+    "tasks": [
+        {
+            // Ctrl+Shift+P -> "Tasks: Run Test Task". Builds and runs every PC
+            // host unit test with MSVC (test/run_host_tests.ps1).
+            "label": "Run host tests",
+            "type": "shell",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/test/run_host_tests.ps1"],
+            "group": { "kind": "test", "isDefault": true },
+            "problemMatcher": ["$msCompile"]
+        }
+    ]
+}

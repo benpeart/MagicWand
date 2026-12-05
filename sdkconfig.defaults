@@ -72,8 +72,20 @@ CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
 # Keep native USB-Serial/JTAG alive for flashing/monitoring while plugged into a PC
 CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
 
-# Networking
+# Networking (see docs/wifi_design.md)
 CONFIG_LWIP_LOCAL_HOSTNAME="magic-wand"
+# Let the station sleep through a few lost beacons instead of waking to hunt for them
+CONFIG_ESP_WIFI_SLP_BEACON_LOST_OPT=y
+# Roaming help from the AP: 802.11k neighbor reports, 802.11v BSS transition, 802.11r fast BSS transition
+CONFIG_ESP_WIFI_11KV_SUPPORT=y
+CONFIG_ESP_WIFI_RRM_SUPPORT=y
+CONFIG_ESP_WIFI_WNM_SUPPORT=y
+CONFIG_ESP_WIFI_11R_SUPPORT=y
+# Faster DHCP on wake: ask for the last address, skip the ~1 s ARP duplicate check
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
+CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
+# IPv4 only: nothing on the wand uses IPv6, and IPv6 RA/ND multicast wakes the radio
+CONFIG_LWIP_IPV6=n
 
 #
 # HTTP Server (Provisioning Portal + prevents HTTP 431 from modern captive portal probes)
@@ -99,3 +111,22 @@ CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
 CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 CONFIG_LOG_COLORS=y
+
+#
+# Magic Wand Hardware (main/Kconfig.projbuild) - see docs/hardware_design.md
+#   Status LED: custom PCB = TI LP5813 on the OMGS3 I2C bus (IO8/IO9), EN on IO1
+#   (100k pull-down), up to 4 common-anode RGB LEDs on OUT0-OUT3 (TCM).
+#   For the hand-wired prototype (1 RGB LED + 3 MOSFETs on IO1/IO2/IO11) select
+#   CONFIG_WAND_LED_BACKEND_GPIO_PWM instead.
+#   Haptic motor MOSFET gate on IO7.
+#
+CONFIG_WAND_LED_BACKEND_LP5813=y
+CONFIG_WAND_LP5813_EN_GPIO=1
+CONFIG_WAND_LP5813_I2C_ADDR=0x50
+CONFIG_WAND_LP5813_LED_COUNT=4
+CONFIG_WAND_LP5813_BOOST_MV=4500
+CONFIG_WAND_LP5813_DC_RED=200
+CONFIG_WAND_LP5813_DC_GREEN=160
+CONFIG_WAND_LP5813_DC_BLUE=200
+CONFIG_WAND_HAPTIC_GPIO=7
+CONFIG_WAND_HAPTIC_PULSE_MS=40

@@ -2,6 +2,7 @@
 
 #include "wifi_capture_task.h"
 #include "wifi_mgr.h"
+#include "wand_settings.h"
 #include "led_status.h"
 #include "queues.h"
 #include "data_types.h"
@@ -119,9 +120,9 @@ static bool transmit_window(const GestureWindow *win, const char *host, uint16_t
 
 static void wifi_capture_task(void *arg)
 {
-    char server_host[64] = {0};
-    uint16_t server_port = 5000;
-    wifi_mgr_get_capture_server(server_host, sizeof(server_host), &server_port);
+    // Capture server from the wand settings (setup portal / menuconfig default)
+    const char *server_host = wand_settings_get()->cap_host;
+    uint16_t server_port = (uint16_t)wand_settings_get()->cap_port;
 
     ESP_LOGI(TAG, "Entering wifi_capture_task (target=%s:%u); waiting for Wi-Fi...",
              server_host, (unsigned)server_port);

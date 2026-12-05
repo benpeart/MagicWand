@@ -17,8 +17,13 @@
 #include "gesture_normalize.h"
 #include "gesture_task.h"
 #include "led_status.h"
+#include "haptic.h"
+#include "battery_fg.h"
 #include "wifi_mgr.h"
 #include "ha_task.h"
+#include "imu_cal_guide.h"
+#include "wand_stats.h"
+#include "wand_settings.h"
 
 // =========================================================================
 // Task & Timing Configuration
@@ -93,6 +98,19 @@ static RawImuSample capture_scratch[RING_CAPACITY];
 static volatile bool s_allow_deep_sleep = false;
 static volatile bool s_calibration_requested = false;
 
+// Diagnostics read by ha_task from another core: single aligned words, no lock needed.
+static volatile uint8_t s_last_accuracy = (uint8_t)BNO08xAccuracy::UNDEFINED;
+static volatile uint32_t s_imu_timeouts = 0;
+
+enum ImuState : uint8_t
+{
+    IMU_STARTING,  // Before init finishes or the first valid quaternion
+    IMU_OK,        // Valid reports are arriving
+    IMU_STALLED,   // The last wait for a report timed out; clears on the next valid one
+    IMU_NOT_FOUND, // initialize() failed; gesture_task never started
+};
+static volatile uint8_t s_imu_state = IMU_STARTING;
+
 // =========================================================================
 // Ring Buffer Helpers
 // =========================================================================
@@ -144,95 +162,137 @@ static void set_reports(void)
         ESP_LOGE(TAG, "Stability Classifier: FAILED");
 }
 
-// One-time assembled-wand calibration following CEVA/Hillcrest Doc 1000-4044:
-//   - Calibrates accelerometer + gyroscope only (Game Rotation Vector ignores mag).
-//   - User holds wand steady in 4-6 orientations (~1s each), then sets it flat
-//     for 2-3s until accuracy reaches MED or HIGH.
-//   - Persists DCD to BNO085 internal flash via dynamic_calibration_save() and
-//     disables dynamic calibration for normal runtime.
-static void run_one_time_calibration(void)
+static bool accuracy_ok(BNO08xAccuracy a)
 {
-    ESP_LOGW(TAG, "=== Starting CEVA/Hillcrest One-Time Calibration (Accel + Gyro) ===");
-    ESP_LOGW(TAG, "Hold wand steady in 4-6 orientations (~1s each), then rest flat for 3s.");
-    led_status_set(WAND_LED_CALIBRATING);
+    return a == BNO08xAccuracy::MED || a == BNO08xAccuracy::HIGH;
+}
 
-    // Enable accelerometer + gyroscope dynamic calibration in a single bitmask call
+static uint8_t accuracy_min(BNO08xAccuracy a, BNO08xAccuracy b, BNO08xAccuracy c)
+{
+    uint8_t m = (uint8_t)a;
+    if ((uint8_t)b < m) m = (uint8_t)b;
+    if ((uint8_t)c < m) m = (uint8_t)c;
+    return m > (uint8_t)BNO08xAccuracy::HIGH ? 0 : m;
+}
+
+// Guided accelerometer + gyroscope calibration of the assembled wand
+// (CEVA/Hillcrest Doc 1000-4044). Started from Home Assistant ("Calibrate IMU")
+// or automatically until one has succeeded (the "calibration prompt" setting).
+// The user holds the wand still in 4-6 clearly different orientations (a short
+// LED flash + buzz confirms each), then lays it flat and still for 3 s.
+// imu_cal_guide decides when the procedure was really followed; only then is the
+// calibration saved to the BNO085's flash. Dynamic calibration is switched off
+// again afterwards, as CEVA recommends for normal running.
+static void run_guided_calibration(void)
+{
+    ESP_LOGW(TAG, "=== IMU calibration: hold the wand still in 4-6 different orientations "
+                  "(~1 s each, wait for the flash), then lay it flat for 3 s ===");
+    wand_stats_set_calibration(WAND_CAL_RUNNING, 0);
+    wifi_mgr_set_app_busy(true); // No roaming scans while sampling
+    led_status_set_overlay(WAND_LED_CALIBRATING);
+
+    wand_cal_result_t result = WAND_CAL_FAILED_TIMEOUT;
+    uint8_t final_accuracy = 0;
+
     if (!imu.dynamic_calibration_enable(BNO08xCalSel::accelerometer | BNO08xCalSel::gyro))
     {
-        ESP_LOGE(TAG, "Failed to enable accel+gyro dynamic calibration!");
-        led_status_flash(WAND_LED_SPELL_REJECT, 800);
-        return;
+        ESP_LOGE(TAG, "Failed to enable accel+gyro dynamic calibration");
+        result = WAND_CAL_FAILED_SAVE;
     }
-
-    const int64_t start_us = esp_timer_get_time();
-    const int64_t timeout_us = 30000000LL; // 30 s max
-    int64_t stable_high_since = 0;
-    bool converged = false;
-
-    while ((esp_timer_get_time() - start_us) < timeout_us)
+    else
     {
-        vTaskDelay(pdMS_TO_TICKS(100));
-        if (!imu.rpt.rv_game.has_new_data())
-            continue;
+        cal_guide_t guide;
+        cal_guide_start(&guide, (uint32_t)(esp_timer_get_time() / 1000));
+        cal_event_t ev = CAL_EVT_NONE;
 
-        bno08x_quat_t rv = imu.rpt.rv_game.get_quat();
-        bno08x_accel_t acc = imu.rpt.linear_accelerometer.get();
-        bno08x_gyro_t gyr = imu.rpt.cal_gyro.get();
-        bno08x_stability_classifier_t stab = imu.rpt.stability_classifier.get();
-
-        // Check individual gyro/accel accuracy AND fused GRV accuracy
-        bool acc_ok = (rv.accuracy == BNO08xAccuracy::MED || rv.accuracy == BNO08xAccuracy::HIGH) &&
-                      (gyr.accuracy == BNO08xAccuracy::MED || gyr.accuracy == BNO08xAccuracy::HIGH) &&
-                      (acc.accuracy == BNO08xAccuracy::MED || acc.accuracy == BNO08xAccuracy::HIGH);
-        bool at_rest = (stab.stability == BNO08xStability::ON_TABLE || stab.stability == BNO08xStability::STATIONARY);
-
-        if (acc_ok && at_rest)
+        while (ev != CAL_EVT_DONE && ev != CAL_EVT_FAILED)
         {
-            if (stable_high_since == 0)
-                stable_high_since = esp_timer_get_time();
-            else if ((esp_timer_get_time() - stable_high_since) >= 2500000LL)
+            vTaskDelay(pdMS_TO_TICKS(50));
+            if (!imu.rpt.rv_game.has_new_data())
+                continue;
+
+            bno08x_quat_t rv = imu.rpt.rv_game.get_quat();
+            bno08x_accel_t acc = imu.rpt.linear_accelerometer.get();
+            bno08x_gyro_t gyr = imu.rpt.cal_gyro.get();
+            bno08x_stability_classifier_t stab = imu.rpt.stability_classifier.get();
+
+            float up[3];
+            cal_up_from_quat(rv.real, rv.i, rv.j, rv.k, up);
+            float gyro_mag = sqrtf(gyr.x * gyr.x + gyr.y * gyr.y + gyr.z * gyr.z);
+            float acc_mag = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
+            bool at_rest = stab.stability == BNO08xStability::ON_TABLE ||
+                           stab.stability == BNO08xStability::STATIONARY;
+            bool acc_ok = accuracy_ok(rv.accuracy) && accuracy_ok(gyr.accuracy) && accuracy_ok(acc.accuracy);
+            final_accuracy = accuracy_min(rv.accuracy, gyr.accuracy, acc.accuracy);
+
+            ev = cal_guide_update(&guide, (uint32_t)(esp_timer_get_time() / 1000), up,
+                                  cal_is_still(gyro_mag, acc_mag), at_rest, acc_ok);
+            switch (ev)
             {
-                converged = true;
+            case CAL_EVT_POSE_CAPTURED:
+                ESP_LOGI(TAG, "Calibration pose %u captured", (unsigned)guide.pose_count);
+                led_status_flash(WAND_LED_SPELL_OK, 250);
+                haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS);
                 break;
+            case CAL_EVT_POSES_DONE:
+                ESP_LOGI(TAG, "Calibration poses done; lay the wand flat and still");
+                led_status_flash(WAND_LED_SPELL_OK, 600);
+                haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS * 3);
+                break;
+            default:
+                break;
+            }
+        }
+
+        if (ev == CAL_EVT_DONE)
+        {
+            if (imu.dynamic_calibration_save())
+            {
+                result = WAND_CAL_OK;
+                ESP_LOGI(TAG, "IMU calibration saved to BNO085 flash (accuracy %u/3)", (unsigned)final_accuracy);
+            }
+            else
+            {
+                result = WAND_CAL_FAILED_SAVE;
+                ESP_LOGE(TAG, "BNO085 dynamic_calibration_save() failed");
             }
         }
         else
         {
-            stable_high_since = 0;
+            result = (guide.failure == CAL_FAIL_ACCURACY) ? WAND_CAL_FAILED_ACCURACY : WAND_CAL_FAILED_TIMEOUT;
+            ESP_LOGW(TAG, "IMU calibration failed (%s); keeping the previous calibration",
+                     wand_stats_cal_result_str(result));
         }
     }
 
-    if (converged)
-    {
-        ESP_LOGI(TAG, "Calibration converged! Saving DCD to BNO085 flash...");
-        if (imu.dynamic_calibration_save())
-        {
-            ESP_LOGI(TAG, "BNO085 dynamic_calibration_save() succeeded.");
-            led_status_flash(WAND_LED_SPELL_OK, 800);
-        }
-        else
-        {
-            ESP_LOGE(TAG, "BNO085 dynamic_calibration_save() FAILED!");
-            led_status_flash(WAND_LED_SPELL_REJECT, 800);
-        }
-    }
-    else
-    {
-        ESP_LOGW(TAG, "Calibration timed out before full convergence; keeping existing DCD.");
-        led_status_flash(WAND_LED_SPELL_REJECT, 800);
-    }
-
-    // Per CEVA/Hillcrest guidance: disable dynamic calibration & autosave during active runtime
     imu.dynamic_calibration_autosave_disable();
     imu.dynamic_calibration_disable(BNO08xCalSel::all);
-    ESP_LOGI(TAG, "Dynamic calibration disabled for normal runtime.");
+
+    led_status_set_overlay(WAND_LED_OFF);
+    led_status_flash(result == WAND_CAL_OK ? WAND_LED_SPELL_OK : WAND_LED_SPELL_REJECT, 800);
+    if (result == WAND_CAL_OK)
+        haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS * 3);
+    wand_stats_set_calibration(result, final_accuracy);
+    wifi_mgr_set_app_busy(false);
+    ha_task_notify_diag_changed();
 }
 
 // =========================================================================
 // Deep Sleep GPIO Hold / Release Helpers (OMGS3 RTC GPIOs)
 // =========================================================================
+// BNO085 SPI data/clock pins (also latched in deep sleep so no BNO input floats)
+#define WAND_BNO_SCLK_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SCL)
+#define WAND_BNO_MOSI_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_DI)
+#define WAND_BNO_MISO_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SDA)
+
+// Undoes latch_bno_pins_for_deep_sleep() after waking. Latched pins ignore every
+// write, so this must run before the SPI bus and BNO driver are re-initialized,
+// or the IMU would be unreachable.
 static void release_bno_deep_sleep_holds(void)
 {
+    gpio_hold_dis(WAND_BNO_SCLK_GPIO);
+    gpio_hold_dis(WAND_BNO_MOSI_GPIO);
+    gpio_hold_dis(WAND_BNO_MISO_GPIO);
     if (WAND_BNO_CS_GPIO != GPIO_NUM_NC)
         gpio_hold_dis(WAND_BNO_CS_GPIO);
     if (WAND_BNO_RST_GPIO != GPIO_NUM_NC)
@@ -263,6 +323,29 @@ static void latch_bno_pins_for_deep_sleep(void)
         gpio_set_level(WAND_BNO_WAKE_GPIO, 1);
         gpio_hold_en(WAND_BNO_WAKE_GPIO);
     }
+
+    // Hold SCLK HIGH (CPOL=1 idle level) and MOSI HIGH, and keep a weak pull-up on
+    // MISO, so none of the BNO085's SPI inputs float mid-rail and draw shoot-through
+    // current during deep sleep (matters most on the custom PCB, which has no
+    // breakout pull-ups). Setting the level before gpio_config() makes the pin
+    // switch from the SPI signal to a plain GPIO output without a glitch.
+    gpio_config_t out_cfg = {};
+    out_cfg.pin_bit_mask = (1ULL << WAND_BNO_SCLK_GPIO) | (1ULL << WAND_BNO_MOSI_GPIO);
+    out_cfg.mode = GPIO_MODE_OUTPUT;
+    gpio_set_level(WAND_BNO_SCLK_GPIO, 1);
+    gpio_set_level(WAND_BNO_MOSI_GPIO, 1);
+    gpio_config(&out_cfg);
+    gpio_set_level(WAND_BNO_SCLK_GPIO, 1);
+    gpio_set_level(WAND_BNO_MOSI_GPIO, 1);
+    gpio_hold_en(WAND_BNO_SCLK_GPIO);
+    gpio_hold_en(WAND_BNO_MOSI_GPIO);
+
+    gpio_config_t in_cfg = {};
+    in_cfg.pin_bit_mask = 1ULL << WAND_BNO_MISO_GPIO;
+    in_cfg.mode = GPIO_MODE_INPUT;
+    in_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
+    gpio_config(&in_cfg);
+    gpio_hold_en(WAND_BNO_MISO_GPIO);
 }
 
 // =========================================================================
@@ -286,12 +369,16 @@ static void enter_deep_sleep(void)
     ESP_LOGI(TAG, "Wand ON_TABLE for %d s -> entering wake-on-motion deep sleep (HINTN=GPIO %d, WAKE=GPIO %d)",
              DEEP_SLEEP_ON_TABLE_MS / 1000, (int)WAND_BNO_HINTN_GPIO, (int)WAND_BNO_WAKE_GPIO);
 
-    // 1. Flush pending HA events on Core 0 and disconnect Wi-Fi cleanly (caches BSSID/channel to RTC)
+    // 1. Flush pending HA events on Core 0, then save the known-AP table and stop Wi-Fi cleanly
     ha_task_prepare_sleep(pdMS_TO_TICKS(1500));
     wifi_mgr_prepare_deep_sleep();
 
-    // 2. Cut LED power rails (external tip LED + OMGS3 onboard RGB_PWR IO34/IO35) and enable per-pin holds
+    // 2. Cut the status LED (LP5813 EN LOW / prototype gates LOW), the haptic gate,
+    //    and OMGS3 onboard RGB_PWR IO34/IO35, with per-pin holds; force the
+    //    MAX17048 fuel gauge into hibernate (3 uA) for the duration of deep sleep.
     led_status_power_off();
+    haptic_power_off();
+    battery_fg_prepare_deep_sleep();
 
     // 3. Put BNO085 into SH-2 Sleep with accel-only STABILITY_DETECTOR (~0.13 mA total!),
     //    drain pending SHTP packets until HINTN settles HIGH, and suspend the HINTN ISR.
@@ -371,6 +458,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
                  MIN_GESTURE_ARC_RAD, copied);
         gesture_window_release(win);
         led_status_flash(WAND_LED_SPELL_REJECT, 450);
+        wand_stats_spell_rejected();
     }
 }
 
@@ -412,16 +500,20 @@ static void gesture_task(void *arg)
         if (!imu.data_available())
         {
             ESP_LOGW(TAG, "IMU data_available() timeout; waiting for reports...");
+            s_imu_timeouts = s_imu_timeouts + 1;
+            s_imu_state = IMU_STALLED;
             continue;
         }
 
         int64_t now = esp_timer_get_time();
 
-        // Handle explicit one-time calibration request while not mid-spell
-        if (s_calibration_requested && (state == GestureState::IDLE || state == GestureState::SETTLING))
+        // Calibration starts only once the wand is armed in the hand (IDLE, not on
+        // the table), so a request made while it lies on the table waits for the user.
+        if (s_calibration_requested && state == GestureState::IDLE &&
+            last_stability != BNO08xStability::ON_TABLE)
         {
             s_calibration_requested = false;
-            run_one_time_calibration();
+            run_guided_calibration();
             state = GestureState::SETTLING;
             settle_still_start_ts = 0;
             continue;
@@ -440,6 +532,9 @@ static void gesture_task(void *arg)
                            game_rv.j * game_rv.j + game_rv.k * game_rv.k;
         if (!isfinite(quat_norm2) || quat_norm2 < 0.25f)
             continue;
+
+        s_last_accuracy = (uint8_t)game_rv.accuracy;
+        s_imu_state = IMU_OK;
 
         if (!imu_ready)
         {
@@ -475,6 +570,9 @@ static void gesture_task(void *arg)
                 stab.stability != BNO08xStability::ON_TABLE)
             {
                 ESP_LOGI(TAG, "Wand picked up -> SETTLING");
+                wifi_mgr_notify_pickup(); // May re-open the setup portal or cut a Wi-Fi backoff short
+                if (state == GestureState::ACTIVE || state == GestureState::COMPLETING)
+                    wifi_mgr_set_app_busy(false);
                 state = GestureState::SETTLING;
                 settle_still_start_ts = 0;
                 on_table_since_ts = 0;
@@ -554,6 +652,7 @@ static void gesture_task(void *arg)
                 ESP_LOGI(TAG, "IDLE -> ACTIVE (energy=%.2f, pitch=%.1f deg)",
                          smoothed_motion_energy, pitch_deg);
                 state = GestureState::ACTIVE;
+                wifi_mgr_set_app_busy(true); // Defer roaming scans until the spell is done
                 gesture_start_ts = now;
                 stillness_start_ts = 0;
                 samples_since_trigger = 0;
@@ -597,11 +696,13 @@ static void gesture_task(void *arg)
                     ESP_LOGI(TAG, "Gesture rejected: too short (active=%u ms < %d ms)",
                              (unsigned)active_ms, MIN_GESTURE_MS);
                     state = GestureState::IDLE;
+                    wifi_mgr_set_app_busy(false);
                     led_status_set(WAND_LED_ARMED);
                 }
                 else if (stillness_exceeded)
                 {
                     process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
+                    wifi_mgr_set_app_busy(false);
                     state = GestureState::COOLDOWN;
                     cooldown_still_start_ts = now;
                     led_status_set(WAND_LED_ARMED);
@@ -625,6 +726,7 @@ static void gesture_task(void *arg)
             if (now >= gesture_complete_deadline || buffer_full)
             {
                 process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
+                wifi_mgr_set_app_busy(false);
                 state = GestureState::COOLDOWN;
                 cooldown_still_start_ts = 0;
                 led_status_set(WAND_LED_ARMED);
@@ -664,6 +766,30 @@ void gesture_task_request_calibration(void)
     s_calibration_requested = true;
 }
 
+void gesture_task_get_diag(gesture_diag_t *out)
+{
+    if (!out)
+        return;
+    uint8_t acc = s_last_accuracy;
+    out->imu_accuracy = (acc <= (uint8_t)BNO08xAccuracy::HIGH) ? (int8_t)acc : (int8_t)-1;
+    out->imu_timeouts = s_imu_timeouts;
+    switch (s_imu_state)
+    {
+    case IMU_OK:
+        out->imu_state = "ok";
+        break;
+    case IMU_STALLED:
+        out->imu_state = "stalled";
+        break;
+    case IMU_NOT_FOUND:
+        out->imu_state = "not_found";
+        break;
+    default:
+        out->imu_state = "starting";
+        break;
+    }
+}
+
 void gesture_task_start(void)
 {
     // Release any deep-sleep GPIO holds on CS, RST, WAKE, and HINTN before initializing SPI/GPIO
@@ -683,6 +809,7 @@ void gesture_task_start(void)
     if (!imu.initialize())
     {
         ESP_LOGE(TAG, "BNO08x initialization failed!");
+        s_imu_state = IMU_NOT_FOUND;
         return;
     }
 
@@ -694,6 +821,16 @@ void gesture_task_start(void)
 
     imu.disable_all_reports();
     set_reports();
+
+    // Until a guided calibration has succeeded, run it on the first pickup after a
+    // power-on/reset (not after every deep-sleep wake, which would be a nuisance).
+    wand_stats_t stats;
+    wand_stats_get(&stats);
+    if (wand_settings_get()->cal_prompt && !stats.cal_ok_ever && wake_cause != ESP_SLEEP_WAKEUP_EXT0)
+    {
+        ESP_LOGW(TAG, "IMU has never been calibrated; calibration starts when the wand is picked up and held still");
+        s_calibration_requested = true;
+    }
 
     xTaskCreatePinnedToCore(
         gesture_task,

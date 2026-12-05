@@ -1,0 +1,278 @@
+menu "Magic Wand Hardware"
+
+    choice WAND_LED_BACKEND
+        prompt "Status LED driver"
+        default WAND_LED_BACKEND_LP5813
+        help
+            Selects how the wand's plain (non-addressable) common-anode RGB status LED(s)
+            are driven. See docs/hardware_design.md Section 2.3.
+
+        config WAND_LED_BACKEND_NONE
+            bool "None (logical LED states only)"
+            help
+                No external LED hardware. LED states are tracked but nothing is driven.
+                The OMGS3 onboard WS2812B is always gated off regardless of this setting.
+
+        config WAND_LED_BACKEND_GPIO_PWM
+            bool "Prototype: 1 RGB LED via 3 low-side N-MOSFETs (LEDC PWM)"
+            help
+                Hand-wired prototype: common anode on VBAT, each cathode (through its
+                series resistor) switched by a logic-level N-MOSFET whose gate is driven
+                by an LEDC PWM channel (default R=IO1, G=IO2, B=IO11).
+
+        config WAND_LED_BACKEND_LP5813
+            bool "Custom PCB: TI LP5813 boost + 4x3 TCM driver (1-4 RGB LEDs)"
+            help
+                Custom wand PCB: TI LP5813 on the OMGS3 fuel-gauge I2C bus (IO8/IO9),
+                EN pin on a GPIO (default IO1) with a 100k pull-down. Drives up to 4
+                common-anode RGB LEDs over 4 shared traces with no MOSFETs or resistors.
+                If the LP5813 does not answer on I2C, the firmware logs a warning,
+                drives EN low, and continues in logical-only mode.
+    endchoice
+
+    if WAND_LED_BACKEND_GPIO_PWM
+        config WAND_LED_R_GPIO
+            int "Red channel MOSFET gate GPIO"
+            range 0 48
+            default 1
+
+        config WAND_LED_G_GPIO
+            int "Green channel MOSFET gate GPIO"
+            range 0 48
+            default 2
+
+        config WAND_LED_B_GPIO
+            int "Blue channel MOSFET gate GPIO"
+            range 0 48
+            default 11
+
+        config WAND_LED_ACTIVE_LOW
+            bool "Invert PWM (LED on when GPIO is LOW)"
+            default n
+            help
+                Leave disabled for the documented low-side N-MOSFET circuit (GPIO HIGH
+                turns the MOSFET and LED on). Enable only if a channel is wired so that
+                a LOW GPIO lights the LED.
+    endif
+
+    if WAND_LED_BACKEND_LP5813
+        config WAND_LP5813_EN_GPIO
+            int "LP5813 EN GPIO"
+            range 0 21
+            default 1
+            help
+                Must be an RTC-capable GPIO (0-21) so it can be held LOW through deep
+                sleep: EN LOW = 0.1 uA shutdown; EN HIGH with chip_en=0 = 26 uA standby.
+
+        config WAND_LP5813_I2C_ADDR
+            hex "LP5813 7-bit I2C base address"
+            default 0x50
+            help
+                LP581x address byte = chip address (5 bits) + register bits 9:8 + R/W.
+                Independent chip address is 0b101xx, where xx is set by the ordering
+                variant (A=00, B=01, C=10, D=11), so the 7-bit base address is
+                0x50 (A), 0x54 (B), 0x58 (C) or 0x5C (D). Registers 0x100-0x3FF use
+                base+1..base+3.
+
+        config WAND_LP5813_LED_COUNT
+            int "Number of RGB LEDs populated (TCM scans)"
+            range 1 4
+            default 4
+            help
+                RGB LED k (k = 0..3 = A..D) has its common anode on OUTk and its
+                R/G/B cathodes on OUT(k+1)/OUT(k+2)/OUT(k+3) (mod 4). Populate LEDs in
+                order A, B, C, D. Each LED is lit 1/N of the time in N-scan mode.
+
+        config WAND_LP5813_BOOST_MV
+            int "Boost output voltage (mV)"
+            range 3000 4500
+            default 4500
+            help
+                VOUT supplies the LED anodes through the high-side scan switches. Green and
+                blue InGaN dies can need up to ~4.0 V at 20 mA (e.g. Kingbright
+                APTF1616SEEZGKQBKC: 3.3 V typ / 4.1 V max), plus ~0.1 V sink headroom and
+                ~0.1 V scan-switch drop, so 4.5 V is the safe default. Lower it only if your
+                LEDs' worst-case Vf at the chosen peak current allows.
+
+        config WAND_LP5813_MAX_CURRENT_51MA
+            bool "Use 51 mA maximum sink current range (default 25.5 mA)"
+            default n
+
+        config WAND_LP5813_DC_RED
+            int "Red dot current (0-255 of max range)"
+            range 0 255
+            default 200
+            help
+                Peak current = value/255 x 25.5 mA (or 51 mA). With N scans the average is
+                peak/N. Tune red/green/blue together so full-scale white looks white.
+
+        config WAND_LP5813_DC_GREEN
+            int "Green dot current (0-255 of max range)"
+            range 0 255
+            default 160
+
+        config WAND_LP5813_DC_BLUE
+            int "Blue dot current (0-255 of max range)"
+            range 0 255
+            default 200
+    endif
+
+    config WAND_HAPTIC_GPIO
+        int "Haptic motor MOSFET gate GPIO (-1 = not fitted)"
+        range -1 21
+        default 7
+        help
+            Low-side N-MOSFET gate for the optional coin vibration motor. Pulsed for
+            WAND_HAPTIC_PULSE_MS when a spell is accepted. Held LOW in deep sleep.
+
+    config WAND_HAPTIC_PULSE_MS
+        int "Haptic pulse length (ms)"
+        range 10 500
+        default 40
+
+endmenu
+
+menu "Magic Wand Settings (defaults)"
+    # Every option in this menu is only a DEFAULT. Each wand can override any of
+    # them in its setup portal (http://192.168.4.1/), which stores the value in
+    # NVS; clearing a field there returns it to the default below. Code reads
+    # the effective values from main/wand_settings.cpp, never these symbols.
+    # Design and rationale: docs/wifi_design.md
+
+    menu "Wi-Fi network"
+        config WAND_WIFI_SSID
+            string "Default Wi-Fi network name (SSID)"
+            default ""
+            help
+                Leave empty to have each wand set up through its setup portal. If
+                set, a freshly flashed wand joins this network without the portal.
+
+        config WAND_WIFI_PASSWORD
+            string "Default Wi-Fi password"
+            default ""
+            help
+                8-63 characters, or empty for an open network. Stored in sdkconfig in
+                plain text: don't put it in sdkconfig.defaults or commit it.
+
+        config WAND_HOSTNAME
+            string "Default hostname"
+            default "magic-wand"
+            help
+                Name the wand gives the router, so it shows in the router's client
+                list instead of "espressif". 1-32 of letters, digits and -.
+                Change it per wand in the setup portal when you have several.
+    endmenu
+
+    menu "Home Assistant / MQTT"
+        config WAND_DEVICE_ID
+            string "Default device ID"
+            default "magic_wand_001"
+            help
+                1-32 of a-z, 0-9, _ and -. Used in the MQTT topics (wand/<id>/...), as
+                the MQTT client ID and in Home Assistant unique IDs, so every wand on
+                the same broker needs a different one (set it per wand in the portal).
+
+        config WAND_DEVICE_NAME
+            string "Default device name in Home Assistant"
+            default "Magic Wand"
+
+        config WAND_MQTT_URI
+            string "Default MQTT broker URI"
+            default "mqtt://192.168.2.145:1883"
+            help
+                mqtt://, mqtts://, ws:// or wss:// followed by host[:port]. Use an IP
+                address: the wand has no mDNS, so .local names don't resolve.
+
+        config WAND_MQTT_USER
+            string "Default MQTT username"
+            default ""
+
+        config WAND_MQTT_PASSWORD
+            string "Default MQTT password"
+            default ""
+            help
+                Stored in sdkconfig in plain text: don't commit it.
+    endmenu
+
+    menu "Setup portal"
+        config WAND_PORTAL_PASSWORD
+            string "Default setup portal Wi-Fi password (8-63 characters)"
+            default "magicwand"
+            help
+                WPA2 password of the "MagicWand-Setup-XXXX" setup network. Anyone who
+                joins it can change every setting, so change it (here or per wand in
+                the portal). The build fails if it is not 8-63 characters.
+
+        config WAND_PORTAL_TIMEOUT_MIN
+            int "Default setup portal idle timeout (minutes)"
+            range 1 60
+            default 5
+            help
+                The portal closes after this long with no phone joined and no page
+                requests, so a forgotten portal cannot keep the wand awake. Picking the
+                wand up re-opens it while setup is still needed.
+    endmenu
+
+    menu "Wi-Fi tuning"
+        config WAND_WIFI_ROAM_RSSI
+            int "Default roam search threshold (dBm)"
+            range -90 -50
+            default -72
+            help
+                When the current AP's signal falls below this, the wand looks for a
+                stronger AP of the same network.
+
+        config WAND_WIFI_ROAM_HYSTERESIS_DB
+            int "Default roam hysteresis (dB)"
+            range 3 20
+            default 8
+            help
+                A candidate AP must be at least this much stronger than the current one
+                before the wand switches. Prevents ping-ponging between two APs.
+
+        config WAND_WIFI_IP_TIMEOUT_S
+            int "Default DHCP timeout after association (seconds)"
+            range 3 30
+            default 8
+            help
+                Associated but no IP after this long counts as a failed attempt.
+
+        config WAND_WIFI_MAX_BACKOFF_S
+            int "Default maximum reconnect backoff (seconds)"
+            range 5 600
+            default 60
+            help
+                Upper limit of the exponential delay between failed attempts. A pickup
+                always cuts a running backoff short.
+
+        config WAND_WIFI_ALLOW_REBOOT
+            bool "Allow a reboot as the last repair step (default)"
+            default y
+            help
+                If restarting and re-initializing the Wi-Fi driver both fail, reboot the
+                ESP32-S3. Only happens while the wand is idle, at most once per 30 minutes,
+                and not again until it has been online since the last such reboot.
+    endmenu
+
+    menu "Wand"
+        config WAND_IMU_CAL_PROMPT
+            bool "Prompt for IMU calibration until one has succeeded (default)"
+            default y
+            help
+                After a power-on or reset, if no guided IMU calibration has ever
+                succeeded, run it on the first pickup. Calibration can always be
+                started from the Home Assistant "Calibrate IMU" button.
+
+        config WAND_CAPTURE_HOST
+            string "Default training capture server host"
+            default "192.168.1.198"
+            help
+                Machine running data/wifi_capture_gestures.py (capture build only).
+
+        config WAND_CAPTURE_PORT
+            int "Default training capture server port"
+            range 1 65535
+            default 5000
+    endmenu
+
+endmenu
