@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_system.h"
+#include "esp_app_desc.h"
 #include "mqtt_client.h"
 #include "nvs.h"
 #include "sdkconfig.h"
@@ -44,7 +45,6 @@ static const char *TAG = "ha_task";
 // the ID keys the topics, the MQTT client ID and the entity unique IDs.
 #define DEVICE_MANUF             "Ben"
 #define DEVICE_MODEL             "Gesture Wand v2 (OMGS3)"
-#define DEVICE_SW                "2.2.0"
 
 #define TOPIC_HA_BIRTH           "homeassistant/status"
 #define TOPIC_MAX                80
@@ -105,10 +105,11 @@ static void build_identity(void)
     snprintf(s_topic_diag, sizeof(s_topic_diag), "wand/%s/diag", cfg->device_id);
     snprintf(s_topic_cmd, sizeof(s_topic_cmd), "wand/%s/cmd", cfg->device_id);
     // device_name passed sr_valid_text (no quotes/backslashes), so it is JSON-safe.
+    // sw_version is the running firmware (version.txt), so HA shows updates.
     snprintf(s_device_block, sizeof(s_device_block),
              "\"device\":{\"identifiers\":[\"%s\"],\"name\":\"%s\",\"manufacturer\":\"" DEVICE_MANUF "\","
-             "\"model\":\"" DEVICE_MODEL "\",\"sw_version\":\"" DEVICE_SW "\"}",
-             cfg->device_id, cfg->device_name);
+             "\"model\":\"" DEVICE_MODEL "\",\"sw_version\":\"%s\"}",
+             cfg->device_id, cfg->device_name, esp_app_get_description()->version);
 }
 
 // One diagnostic entity read out of the wand/<id>/diag JSON.
@@ -714,6 +715,11 @@ void ha_task_notify_diag_changed(void)
         return;
     xEventGroupSetBits(s_mqtt_events, DIAG_DIRTY_BIT);
     ha_wake();
+}
+
+bool ha_task_is_connected(void)
+{
+    return s_mqtt_events && (xEventGroupGetBits(s_mqtt_events) & MQTT_CONNECTED_BIT);
 }
 
 void ha_task_prepare_sleep(TickType_t timeout_ticks)

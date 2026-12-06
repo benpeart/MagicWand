@@ -49,3 +49,19 @@ wand_host_test(settings_rules
 
 wand_host_test(gesture_normalize
     SOURCES ${MAIN_DIR}/gesture_normalize.cpp test_gesture_normalize_host.cpp)
+
+wand_host_test(ota_image
+    SOURCES ${MAIN_DIR}/ota_image.c test_ota_image_host.c)
+
+# PowerShell checks (need pwsh 7): the firmware-upload tool against a mock
+# wand, and the partition/rollback/signing configuration updates depend on.
+find_program(PWSH_EXE pwsh)
+if(PWSH_EXE)
+    add_test(NAME build_config
+        COMMAND ${PWSH_EXE} -NoProfile -NonInteractive -File ${CMAKE_CURRENT_SOURCE_DIR}/test_build_config.ps1)
+    add_test(NAME upload_firmware_tool
+        COMMAND ${PWSH_EXE} -NoProfile -NonInteractive -File ${CMAKE_CURRENT_SOURCE_DIR}/test_upload_firmware.ps1)
+    set_tests_properties(upload_firmware_tool PROPERTIES TIMEOUT 180)
+else()
+    message(STATUS "pwsh not found: skipping the PowerShell tests")
+endif()

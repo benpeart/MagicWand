@@ -30,6 +30,11 @@ static_assert(sizeof(CONFIG_WAND_PORTAL_PASSWORD) - 1 >= 8 && sizeof(CONFIG_WAND
 #else
 #define DEF_CAL_PROMPT 0
 #endif
+#ifdef CONFIG_WAND_WEB_ON_USB
+#define DEF_WEB_ON_USB 1
+#else
+#define DEF_WEB_ON_USB 0
+#endif
 
 // =========================================================================
 // Field table
@@ -106,6 +111,7 @@ static const Field FIELDS[] = {
     BOOL("cal_prompt", "Calibration prompt", cal_prompt, DEF_CAL_PROMPT),
     TEXT("cap_host", "Capture server host", cap_host, CONFIG_WAND_CAPTURE_HOST, sr_valid_host),
     INT("cap_port", "Capture server port", cap_port, CONFIG_WAND_CAPTURE_PORT, 1, 65535),
+    BOOL("web_usb", "Web access on USB power", web_on_usb, DEF_WEB_ON_USB),
 };
 #define FIELD_COUNT (sizeof(FIELDS) / sizeof(FIELDS[0]))
 

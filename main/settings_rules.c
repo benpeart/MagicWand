@@ -174,13 +174,13 @@ bool sr_parse_int(const char *s, int32_t min, int32_t max, int32_t *out)
     return true;
 }
 
-bool sr_valid_mqtt_uri(const char *s)
+// scheme://host[:port][path] with one of the given schemes, at most 127 characters.
+static bool valid_uri(const char *s, const char *const *schemes, size_t n_schemes)
 {
     if (!s || strlen(s) > 127)
         return false;
-    static const char *const schemes[] = {"mqtt://", "mqtts://", "ws://", "wss://"};
     const char *p = NULL;
-    for (size_t i = 0; i < sizeof(schemes) / sizeof(schemes[0]); i++)
+    for (size_t i = 0; i < n_schemes; i++)
     {
         size_t n = strlen(schemes[i]);
         if (strncmp(s, schemes[i], n) == 0)
@@ -229,6 +229,71 @@ bool sr_valid_mqtt_uri(const char *s)
             return false;
     }
     return true;
+}
+
+bool sr_valid_mqtt_uri(const char *s)
+{
+    static const char *const schemes[] = {"mqtt://", "mqtts://", "ws://", "wss://"};
+    return valid_uri(s, schemes, sizeof(schemes) / sizeof(schemes[0]));
+}
+
+static int b64_value(char c)
+{
+    if (c >= 'A' && c <= 'Z') return c - 'A';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+    if (c >= '0' && c <= '9') return c - '0' + 52;
+    if (c == '+') return 62;
+    if (c == '/') return 63;
+    return -1;
+}
+
+// Standard base64 with '=' padding. False on bad input or if it doesn't fit.
+static bool b64_decode(const char *in, char *out, size_t out_len)
+{
+    size_t n = strlen(in), o = 0;
+    if (n == 0 || n % 4 != 0)
+        return false;
+    for (size_t i = 0; i < n; i += 4)
+    {
+        int v[4];
+        for (int k = 0; k < 4; k++)
+        {
+            char c = in[i + k];
+            v[k] = (c == '=' && i + 4 == n && k >= 2) ? 0 : b64_value(c);
+            if (v[k] < 0)
+                return false;
+        }
+        if (in[i + 2] == '=' && in[i + 3] != '=')
+            return false;
+        unsigned triple = ((unsigned)v[0] << 18) | ((unsigned)v[1] << 12) | ((unsigned)v[2] << 6) | (unsigned)v[3];
+        int bytes = (in[i + 2] == '=') ? 1 : (in[i + 3] == '=') ? 2 : 3;
+        for (int k = 0; k < bytes; k++)
+        {
+            if (o + 1 >= out_len)
+                return false;
+            out[o++] = (char)((triple >> (16 - 8 * k)) & 0xFF);
+        }
+    }
+    out[o] = '\0';
+    return true;
+}
+
+bool sr_basic_auth_matches(const char *header, const char *password)
+{
+    if (!header || !password || strncmp(header, "Basic ", 6) != 0)
+        return false;
+    char dec[160];
+    if (!b64_decode(header + 6, dec, sizeof(dec)))
+        return false;
+    const char *colon = strchr(dec, ':');
+    if (!colon)
+        return false;
+    const char *got = colon + 1;
+    size_t got_len = strlen(got), want_len = strlen(password);
+    unsigned diff = (unsigned)(got_len ^ want_len);
+    for (size_t i = 0; i < want_len; i++)
+        diff |= (unsigned char)password[i] ^ (unsigned char)(i < got_len ? got[i] : 0);
+    return diff == 0;
 }
 
 bool sr_valid_static_ip_set(const char *ip, const char *gw, const char *nm, const char *dns)

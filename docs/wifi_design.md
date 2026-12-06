@@ -13,7 +13,7 @@ Status: **implemented** (`wifi_supervisor`, `wifi_policy`, `wifi_mgr`, `ha_task`
 | **Observable** | Publishes connection health and other diagnostics to Home Assistant so the wand can be checked on without a serial cable |
 | **Recoverable setup** | A wand with no or wrong credentials always offers the setup portal when picked up |
 
-Out of scope (possible later): multiple network names, enterprise authentication, OTA.
+Out of scope (possible later): multiple network names, enterprise authentication. Firmware updates over Wi-Fi are covered in [Firmware Updates](ota_updates.md).
 
 ## 2. Network Configuration (UniFi Dream Machine Pro)
 
@@ -65,8 +65,8 @@ This SSID is shared with your other IoT devices, so anything that could break th
 | **DHCP reservation (Fixed IP)** | Reserve an address for the wand's MAC in UniFi. Leave the portal's static-IP fields empty. The firmware's "restore last IP" DHCP makes this almost as fast as a static IP, with no risk of a stale static address |
 | Lease time | Default (24 h) or longer |
 | **Firewall: IoT → HA** | Allow TCP **1883** (MQTT) from the wand (or the IoT VLAN) to the Home Assistant / Mosquitto host. Also allow 8883 if you later enable TLS. Return traffic is allowed as established/related |
-| Firewall: IoT → dev PC | During training data capture only: allow TCP **5000** to the capture PC |
-| Internet access | Not needed (no NTP or OTA today). Blocking it for the wand is fine |
+| Firewall: IoT → dev PC | During training data capture only: allow TCP **5000** to the capture PC. The settings page and firmware uploads need nothing extra: the PC opens those connections (LAN → IoT, TCP 80) |
+| Internet access | Not needed (no NTP; firmware updates are uploaded from the LAN). Blocking it for the wand is fine |
 | mDNS reflector to IoT | Not needed (the broker is addressed by IP) |
 
 ### 2.4 Wi-Fi 6 and IPv6
@@ -220,7 +220,9 @@ There is no periodic re-launch: the wand never wakes on its own to open the port
 
 **Saving:** validates every field first (nothing is written if any value is rejected; the phone shows which), writes NVS with every result checked, clears the known-AP table if the SSID or password changed, and reboots. Settings are read once at boot, so the reboot is what applies them.
 
-**Form:** the page can change every setting in §13. A field shows the value saved on this wand, or is empty with the default as a grey placeholder; emptying a field returns it to the default. Passwords are never sent to the page: blank keeps the saved one. Static IP is an advanced option with IP, gateway, netmask and **DNS** fields; leave it empty when using a DHCP reservation.
+**Form:** the page can change every setting in §13. A field shows the value saved on this wand, or is empty with the default as a grey placeholder; emptying a field returns it to the default. Passwords are never sent to the page: blank keeps the saved one. Static IP is an advanced option with IP, gateway, netmask and **DNS** fields; leave it empty when using a DHCP reservation. A **Firmware** section below the form shows the running version and uploads a new image ([Firmware Updates](ota_updates.md)).
+
+**On the home network:** the same web server (one server, port 80) also runs while the wand is online **on USB power**, with *Web access on USB power* on, so settings can be changed and firmware uploaded from a PC on the LAN. Requests there need HTTP Basic authentication with the portal password (any user name); requests that arrive over the SoftAP don't, since joining it already took that password. On the LAN, unknown URLs get a plain 404 instead of the captive-portal redirect. Deep sleep is blocked while this is available; on battery the server only runs with the portal.
 
 ## 10. Power & Speed Configuration
 
@@ -310,6 +312,7 @@ Values are stored in NVS (`wand_cfg`); an absent key means "use the default". Ea
 | Static IP, gateway, netmask, DNS (`static_ip` …) | none (DHCP) | All of IP/gateway/netmask or none; gateway in the subnet; DNS optional |
 | IMU calibration prompt (`cal_prompt`) | `WAND_IMU_CAL_PROMPT` = on | On / off |
 | Training capture server / port (`cap_host`, `cap_port`) | `WAND_CAPTURE_HOST` = `192.168.1.198`, `WAND_CAPTURE_PORT` = 5000 | Host name or IPv4; 1–65535 |
+| Web access on USB power (`web_usb`) | `WAND_WEB_ON_USB` = on | On / off; settings page and firmware upload on the home network (port 80, portal password) while on USB power; see [Firmware Updates](ota_updates.md) |
 
 The Wi-Fi and MQTT password defaults end up in `sdkconfig` in plain text, so keep them out of `sdkconfig.defaults` and version control, or leave them empty and use the portal.
 

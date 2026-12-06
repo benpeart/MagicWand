@@ -248,6 +248,26 @@ static void test_roaming(void)
     CHECK(wp_threshold_after_failed_search(-90) == -90);
 }
 
+// The settings page and firmware upload are reachable from the home network
+// only on USB power, online, with the setting on; the wand stays awake for it
+// only on USB power with the setting on, never on battery.
+static void test_web_access(void)
+{
+    printf("web access\n");
+    CHECK(wp_web_on_lan(true, true, true));
+    CHECK(!wp_web_on_lan(false, true, true)); // Setting off
+    CHECK(!wp_web_on_lan(true, false, true)); // On battery
+    CHECK(!wp_web_on_lan(true, true, false)); // Offline
+    CHECK(!wp_web_on_lan(false, false, false));
+
+    CHECK(wp_web_keeps_awake(true, true));
+    CHECK(!wp_web_keeps_awake(true, false));  // Battery: sleep as usual
+    CHECK(!wp_web_keeps_awake(false, true));  // Setting off: sleep on USB too
+    CHECK(!wp_web_keeps_awake(false, false));
+    // Kept awake while reconnecting on USB, so the page comes back by itself
+    CHECK(wp_web_keeps_awake(true, true) && !wp_web_on_lan(true, true, false));
+}
+
 int main(void)
 {
     test_classify();
@@ -257,6 +277,7 @@ int main(void)
     test_credentials();
     test_portal();
     test_roaming();
+    test_web_access();
     printf("%d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

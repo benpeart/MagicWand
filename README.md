@@ -51,6 +51,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 | [**Hardware Design & Power Guide**](docs/hardware_design.md) | OMGS3 pinout, prototype wiring, **complete custom-PCB schematic, netlist & BOM** (BNO086, LP5813 RGB LED driver, haptic, Hall stand switch, USB-C), LED states, low-power mods and Wake-on-Motion deep sleep. |
 | [**PCB Design Prompt**](docs/pcb_design_prompt.md) | Ready-to-paste prompt for having Claude lay out the custom wand PCB (KiCad / EasyEDA Pro). |
 | [**Setup & Configuration**](docs/setup_and_configuration.md) | Development machine setup (ESP-IDF, Python venv), the `MagicWand-Setup-XXXX` Wi-Fi setup portal, the guided BNO085 calibration, and the Home Assistant entities, buttons and diagnostics. |
+| [**Firmware Updates (OTA)**](docs/ota_updates.md) | Updating a sealed wand over Wi-Fi: uploading a build from the settings page or the PC, signing, automatic rollback. |
 | [**Wi-Fi Design**](docs/wifi_design.md) | How the wand connects fast, roams between access points and repairs its own connection; when the setup portal opens; recommended router (UniFi) settings; Home Assistant diagnostics. |
 | [**Build & Test Guide**](docs/build_and_test.md) | Building & flashing the ESP32-S3, running the host-side unit tests (normalization, Wi-Fi policy, IMU calibration), and live 2D spell verification (`--verify-only`) before recording training data. |
 | [**Training & Deployment Guide**](docs/training_and_deployment.md) | Collecting training data (spells + `negative` class), training and exporting the INT8 model to `main/model.cpp`, switching to live inference mode, and configuring Home Assistant automations. |
@@ -69,7 +70,7 @@ The default firmware and training pipeline target **8 core topologically distinc
    ```bash
    python training/training_script.py --data-dir data/raw
    ```
-4. **Deploy to Home Assistant:** Set `#define WAND_CAPTURE_MODE 0` in `main/main.cpp`, rebuild, flash, and build automations around the auto-discovered `event.magic_wand_spell` entity. The **Calibrate IMU** and **Start WiFi setup** buttons and the wand's diagnostics appear on the same device page.
+4. **Deploy to Home Assistant:** Set `#define WAND_CAPTURE_MODE 0` in `main/main.cpp`, rebuild, flash, and build automations around the auto-discovered `event.magic_wand_spell` entity. The **Calibrate IMU** and **Start WiFi setup** buttons and the wand's diagnostics appear on the same device page. After the first USB flash, update the wand over Wi-Fi ([Firmware Updates](docs/ota_updates.md)).
 
 ---
 
@@ -81,6 +82,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── pcb_design_prompt.md        # Prompt for laying out the custom wand PCB
 │   ├── setup_and_configuration.md  # Dev machine, Wi-Fi setup portal, IMU calibration, Home Assistant
 │   ├── wifi_design.md              # Wi-Fi supervisor design, router settings, HA diagnostics
+│   ├── ota_updates.md              # Firmware updates over Wi-Fi: upload, signing, rollback
 │   ├── build_and_test.md           # ESP-IDF build, host unit tests, live 2D verification
 │   └── training_and_deployment.md  # Data capture, INT8 training, HA deployment
 ├── main/
@@ -101,6 +103,8 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── wifi_supervisor.cpp/.h      # Station owner: fast connect, roaming, repair ladder, portal decisions
 │   ├── wifi_policy.c/.h            # Pure-C Wi-Fi decisions: reasons, AP ranking, backoff, ladder (host-tested)
 │   ├── ha_task.cpp/.h              # Home Assistant MQTT discovery, spells, diagnostics, command buttons
+│   ├── ota_update.cpp/.h           # Firmware updates: receive + check an uploaded image, first-boot confirm/rollback
+│   ├── ota_image.c/.h              # Pure-C upload checks and /version reply (host-tested)
 │   ├── wifi_capture_task.cpp/.h    # TCP 64x4 CSV streamer for training & live 2D verify
 │   ├── serial_capture_task.cpp/.h  # Optional UART 64x4 CSV streamer
 │   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813 or 3-MOSFET PWM backend)
@@ -117,6 +121,13 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── test_gesture_normalize_host.cpp  # Host C++ invariance & separability test suite
 │   ├── test_wifi_policy_host.c          # Host tests for wifi_policy.c
 │   ├── test_imu_cal_guide_host.c        # Host tests for imu_cal_guide.c
-│   └── test_settings_rules_host.c       # Host tests for settings_rules.c
+│   ├── test_settings_rules_host.c       # Host tests for settings_rules.c
+│   ├── test_ota_image_host.c            # Host tests for ota_image.c
+│   ├── test_build_config.ps1            # Partition layout, rollback/signing config, key not committed
+│   └── test_upload_firmware.ps1         # upload_firmware.ps1 against a mock wand
+├── tools/
+│   └── upload_firmware.ps1         # Upload a build to a wand over Wi-Fi and report the outcome
+├── partitions.csv                  # 8 MB flash: NVS + two 3 MB OTA firmware slots
+├── version.txt                     # Firmware version (shown in Home Assistant and on the settings page)
 └── sdkconfig.defaults              # OMGS3 flash/PSRAM, BNO085 SPI+WAKE GPIOs, 160 MHz DFS & PM, Wi-Fi/lwIP tuning
 ```

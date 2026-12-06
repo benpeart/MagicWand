@@ -6,14 +6,17 @@ Always validate the math and live 2D normalization **before** spending time reco
 
 ## 1. Run the Host Unit Tests
 
-The parts of the firmware that don't touch hardware are compiled with your PC's own compiler and tested in seconds, before anything is flashed. `test/CMakeLists.txt` builds four suites and registers them with CTest. All of them treat compiler warnings as errors (`/W4 /WX` with MSVC, `-Wall -Wextra -Werror` with gcc/clang).
+The parts of the firmware that don't touch hardware are compiled with your PC's own compiler and tested in seconds, before anything is flashed. `test/CMakeLists.txt` builds five C/C++ suites and registers them with CTest, along with two PowerShell checks. The C/C++ suites treat compiler warnings as errors (`/W4 /WX` with MSVC, `-Wall -Wextra -Werror` with gcc/clang).
 
 | Suite | Code under test | What it checks |
 | :--- | :--- | :--- |
 | `gesture_normalize` | `main/gesture_normalize.cpp` | 13 invariants of the 64-point 2D normalizer: static/dynamic 180° shaft roll, yaw/pitch, 350 ms vs 2000 ms tempo, sweep vigor, *Lumos* vs *Nox* separability, micro-bump rejection |
-| `wifi_policy` | `main/wifi_policy.c` | Disconnect-reason classification, known-AP ranking and benching, backoff/jitter bounds, repair ladder, portal and roam decisions (140 checks) |
+| `wifi_policy` | `main/wifi_policy.c` | Disconnect-reason classification, known-AP ranking and benching, backoff/jitter bounds, repair ladder, portal and roam decisions, and when the web server runs and keeps the wand awake (150 checks) |
 | `imu_cal_guide` | `main/imu_cal_guide.c` | Guided calibration: pose capture, drift, rest, accuracy and timeout handling (31 checks) |
-| `settings_rules` | `main/settings_rules.c` | Every setup-portal field rule: device IDs, passwords, MQTT URIs, IPv4 and static-IP sets (87 checks) |
+| `settings_rules` | `main/settings_rules.c` | Every setup-portal field rule: device IDs, passwords, host names, MQTT URIs, IPv4 and static-IP sets, and the web-page password check (110 checks) |
+| `ota_image` | `main/ota_image.c` | Firmware uploads: slot size, file type, project name and version read from the image header, and the `/version` reply (35 checks) |
+| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, rollback and image signing on, the signing key never tracked by git (needs `pwsh`) |
+| `upload_firmware_tool` | `tools/upload_firmware.ps1` | Runs the upload tool against a mock wand: confirmed, rolled back, wrong password, refused image, busy, unreachable (about 30 s; needs `pwsh`) |
 
 ### Windows (Visual Studio 2022 Build Tools / MSVC)
 
@@ -21,9 +24,9 @@ Prerequisites: [setup §1B](setup_and_configuration.md#b-host-compiler-unit-test
 
 * **One command** (any PowerShell; it sets up the MSVC environment itself):
   ```powershell
-  .	estun_host_tests.ps1
+  .\test\run_host_tests.ps1
   ```
-  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 4`, and exits non-zero if anything fails.
+  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 7`, and exits non-zero if anything fails.
 * **VS Code:** `Ctrl+Shift+P` → **Tasks: Run Test Task** runs the same script. With the **CMake Tools** extension, `.vscode/settings.json` points it at `test/` (not the ESP-IDF project in the repo root). Select the kit **Visual Studio Build Tools 2022 Release - amd64** once; after that the **Testing** panel lists and runs each suite, and you can set breakpoints in the code under test and debug it with the MSVC debugger.
 
 ### Linux / macOS
@@ -56,6 +59,10 @@ Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_
    idf.py -p COMx flash monitor
    ```
    *(Replace `COMx` with `/dev/ttyACM0` or `/dev/cu.usbmodem*` on Linux/macOS. Press `Ctrl+]` to exit the monitor.)*
+
+   > **Signing key:** builds are signed with `secure_boot_signing_key.pem` in the project root (never committed). Create it once, or restore your backup, before the first build. See [Firmware Updates](ota_updates.md) §2.1.
+   >
+   > **Over Wi-Fi after the first flash:** USB is needed once to install the two-slot partition table. After that, upload `build/magic_wand.bin` to a wand on USB power from the **Firmware** section of its settings page (`http://<IP>/`), or with `.\tools\upload_firmware.ps1 -Wand <IP>` (VS Code task **Upload firmware to wand (Wi-Fi)**). See [Firmware Updates](ota_updates.md).
 
    > **Manual ROM Download Mode recovery:** Normal flashing is hands-free because `VBUS` (`IO33`) pauses Auto Light-Sleep while plugged into USB-C and `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` is enabled. If a crash or sleep bug ever locks the COM port, hold **BOOT**, tap **RST**, release **BOOT**, run `idf.py -p COMx flash`, and tap **RST** once after flashing to exit the hardware download-mode latch.
 

@@ -38,6 +38,11 @@ void ha_task_prepare_sleep(TickType_t timeout_ticks);
 // task and before ha_task_start() (then it does nothing).
 void ha_task_notify_diag_changed(void);
 
+// True while connected to the MQTT broker. A new firmware counts as healthy
+// only once this is true (ota_update.cpp), so a build that can't reach Home
+// Assistant is rolled back.
+bool ha_task_is_connected(void);
+
 #ifdef __cplusplus
 }
 #endif

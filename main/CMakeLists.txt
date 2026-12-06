@@ -21,6 +21,10 @@ idf_component_register(
         driver
         spi_flash
         wpa_supplicant  # esp_wnm.h: 802.11v BSS transition queries when roaming
+        # Firmware upload (ota_update.cpp)
+        app_update
+        esp_app_format
+        bootloader_support
 
         # Third-party libs
         esp-tflite-micro

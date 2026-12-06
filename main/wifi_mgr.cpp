@@ -1,12 +1,26 @@
-// Wi-Fi manager: the setup portal's web page and captive DNS, the optional
-// static IP, and the public networking API. Settings live in wand_settings. The station connection itself is run by
-// wifi_supervisor.cpp. See wifi_mgr.h and docs/wifi_design.md.
+// Wi-Fi manager: the wand's web server (settings page and firmware upload), the
+// setup portal's captive DNS, the optional static IP, and the public networking
+// API. Settings live in wand_settings; the station connection itself is run by
+// wifi_supervisor.cpp. See wifi_mgr.h, docs/wifi_design.md and docs/ota_updates.md.
+//
+// One web server on port 80 serves the same pages in two situations:
+//   - Setup portal open: to phones on the MagicWand-Setup network (no further
+//     password: joining that network already needed the portal password), plus
+//     captive-portal redirects.
+//   - On USB power and online (setting "Web access on USB power"): to the home
+//     network at http://<wand IP>/, every page behind the portal password.
+// Otherwise it is off, so the wand can sleep.
 #include "wifi_mgr.h"
 #include "wifi_supervisor.h"
 #include "wand_settings.h"
+#include "settings_rules.h"
+#include "wifi_policy.h"
+#include "battery_fg.h"
+#include "ota_update.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/semphr.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -32,6 +46,11 @@ static httpd_handle_t s_httpd = NULL;
 static TaskHandle_t s_dns_task_hdl = NULL;
 static volatile bool s_dns_running = false;
 static bool s_initialized = false;
+
+// Why the web server is running (it runs while either is true).
+static SemaphoreHandle_t s_web_lock = NULL;
+static bool s_web_portal = false;   // Setup portal open
+static bool s_web_lan = false;      // USB power + online + "Web access on USB power"
 
 // =========================================================================
 // Optional static IPv4
@@ -302,6 +321,8 @@ static const char PORTAL_HTML[] =
     "<label>Portal password (8-63 characters)</label><input name='portal_pass' type='password' maxlength='63'>"
     "<p class='sub'>Use the new password to join MagicWand-Setup next time.</p>"
     "<label>Close after idle (minutes)</label><input name='portal_to' type='number'>"
+    "<label>Web access from the home network on USB power</label><select name='web_usb'><option value=''></option><option value='1'>On</option><option value='0'>Off</option></select>"
+    "<p class='sub'>When on, this page is at http://&lt;wand IP&gt;/ while the wand is plugged in, behind the portal password.</p>"
     "</details>"
 
     "<details><summary>Advanced Wi-Fi</summary>"
@@ -324,7 +345,16 @@ static const char PORTAL_HTML[] =
     "</details>"
 
     "<button type='submit' class='btn-primary'>Save &amp; Restart</button>"
-    "</form><div id='msg'></div></div>"
+    "</form><div id='msg'></div>"
+
+    "<details><summary>Firmware</summary>"
+    "<p class='sub' id='fw'></p>"
+    "<input type='file' id='fwFile' accept='.bin'>"
+    "<button type='button' class='btn-primary' onclick='upload()'>Upload &amp; Install</button>"
+    "<p class='sub'>Choose build/magic_wand.bin. Only firmware built for this wand and signed with your key is accepted; "
+    "if it can't get back online within 2 minutes, the wand returns to the current version.</p>"
+    "<div id='fwmsg' class='sub'></div>"
+    "</details></div>"
     "<script>"
     "function esc(s){return s.replace(/[&<>\"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','\"':'&quot;',\"'\":'&#39;'}[c]));}"
     "const F=document.getElementById('cfgForm');"
@@ -348,11 +378,54 @@ static const char PORTAL_HTML[] =
     "const body=new URLSearchParams(new FormData(F)).toString();"
     "try{const r=await fetch('/save',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body});"
     "const t=await r.text();m.className=r.ok?'ok':'err';m.textContent=t;}catch(err){m.className='ok';m.textContent='Saved! The wand is restarting...';}};"
-    "loadCfg();scan();"
+    "async function loadFw(){try{const v=await(await fetch('/version')).json();"
+    "document.getElementById('fw').textContent='Running '+v.version+(v.confirmed?'':' (confirming...)')"
+    "+(v.rolled_back?'. '+v.rolled_back+' failed and was rolled back.':'');}catch(e){}}"
+    "function upload(){const f=document.getElementById('fwFile').files[0],m=document.getElementById('fwmsg');"
+    "if(!f){m.textContent='Choose a firmware file first.';return;}"
+    "const x=new XMLHttpRequest();x.open('POST','/update');"
+    "x.upload.onprogress=e=>{if(e.lengthComputable)m.textContent='Uploading '+Math.round(e.loaded*100/e.total)+'%';};"
+    "x.upload.onload=()=>{m.textContent='Checking and installing...';};"
+    "x.onload=()=>{m.textContent=x.responseText;if(x.status==200)setTimeout(()=>location.reload(),20000);};"
+    "x.onerror=()=>{m.textContent='Upload failed: connection lost.';};x.send(f);}"
+    "loadCfg();scan();loadFw();"
     "</script></body></html>";
+
+// True if the request came in over the setup network (the SoftAP). Joining it
+// already took the portal password, so no second password is asked there.
+static bool via_setup_network(httpd_req_t *req)
+{
+    struct sockaddr_in local = {};
+    socklen_t len = sizeof(local);
+    if (getsockname(httpd_req_to_sockfd(req), (struct sockaddr *)&local, &len) != 0 || local.sin_family != AF_INET)
+        return false;
+    esp_netif_ip_info_t ap = {};
+    return s_ap_netif && esp_netif_get_ip_info(s_ap_netif, &ap) == ESP_OK && local.sin_addr.s_addr == ap.ip.addr;
+}
+
+// Every page on the home network needs the portal password (HTTP Basic auth:
+// the browser asks once, tools send it with -u). Replies 401 and returns false
+// otherwise.
+static bool authorized(httpd_req_t *req)
+{
+    if (via_setup_network(req))
+        return true;
+    char hdr[200];
+    if (httpd_req_get_hdr_value_str(req, "Authorization", hdr, sizeof(hdr)) != ESP_OK)
+        hdr[0] = '\0';
+    if (sr_basic_auth_matches(hdr, wand_settings_get()->portal_pass))
+        return true;
+    httpd_resp_set_status(req, "401 Unauthorized");
+    httpd_resp_set_hdr(req, "WWW-Authenticate", "Basic realm=\"MagicWand\"");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, "Password required: the wand's setup-portal password (any user name)\n");
+    return false;
+}
 
 static esp_err_t http_root_handler(httpd_req_t *req)
 {
+    if (!authorized(req))
+        return ESP_OK;
     wifi_supervisor_portal_activity();
     httpd_resp_set_type(req, "text/html");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store");
@@ -362,6 +435,8 @@ static esp_err_t http_root_handler(httpd_req_t *req)
 // Current settings for the form (passwords are never sent back).
 static esp_err_t http_config_handler(httpd_req_t *req)
 {
+    if (!authorized(req))
+        return ESP_OK;
     wifi_supervisor_portal_activity();
     const size_t cap = 4096;
     char *resp = (char *)malloc(cap);
@@ -384,6 +459,8 @@ static esp_err_t http_config_handler(httpd_req_t *req)
 // connection (the portal may have been opened from Home Assistant while online).
 static esp_err_t http_scan_handler(httpd_req_t *req)
 {
+    if (!authorized(req))
+        return ESP_OK;
     wifi_supervisor_portal_activity();
     wifi_scan_config_t scan_cfg = {};
     scan_cfg.show_hidden = false;
@@ -479,6 +556,8 @@ static bool form_lookup(const char *key, char *out, size_t out_len, void *ctx)
 // the new settings (they are read once at boot).
 static esp_err_t http_save_handler(httpd_req_t *req)
 {
+    if (!authorized(req))
+        return ESP_OK;
     wifi_supervisor_portal_activity();
     if (req->content_len <= 0 || req->content_len > MAX_FORM_BYTES)
     {
@@ -534,10 +613,37 @@ static esp_err_t http_save_handler(httpd_req_t *req)
     return ESP_OK;
 }
 
-// Any unknown URL (OS captive-portal probes) is sent to the setup page.
-static esp_err_t http_captive_redirect_handler(httpd_req_t *req, httpd_err_code_t err)
+// POST /update: the body is build/magic_wand.bin; installs it and restarts.
+static esp_err_t http_update_handler(httpd_req_t *req)
+{
+    if (!authorized(req))
+        return ESP_OK;
+    wifi_supervisor_portal_activity();
+    return ota_update_handle_upload(req);
+}
+
+// GET /version: what's running (for the page and tools/upload_firmware.ps1).
+static esp_err_t http_version_handler(httpd_req_t *req)
+{
+    if (!authorized(req))
+        return ESP_OK;
+    char json[192];
+    size_t n = ota_update_version_json(json, sizeof(json));
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_send(req, json, (ssize_t)n);
+}
+
+// Unknown URLs: phones on the setup network probe for captive portals, so they
+// are sent to the setup page; on the home network it's a plain 404.
+static esp_err_t http_not_found_handler(httpd_req_t *req, httpd_err_code_t err)
 {
     (void)err;
+    if (!via_setup_network(req))
+    {
+        httpd_resp_send_err(req, HTTPD_404_NOT_FOUND, "Not found");
+        return ESP_OK;
+    }
     wifi_supervisor_portal_activity();
     httpd_resp_set_status(req, "302 Temporary Redirect");
     httpd_resp_set_hdr(req, "Location", "http://192.168.4.1/");
@@ -545,35 +651,86 @@ static esp_err_t http_captive_redirect_handler(httpd_req_t *req, httpd_err_code_
 }
 
 // =========================================================================
-// Portal services (switched on/off by the supervisor)
+// Web server on/off
 // =========================================================================
-static void portal_services_start(void)
+// Starts or stops the server to match s_web_portal / s_web_lan. Called with
+// s_web_lock held.
+static void web_apply_locked(void)
 {
-    if (!s_httpd)
+    bool want = s_web_portal || s_web_lan;
+    if (want && !s_httpd)
     {
         httpd_config_t hcfg = HTTPD_DEFAULT_CONFIG();
         hcfg.stack_size = 6144;
         hcfg.max_uri_handlers = 8;
         hcfg.lru_purge_enable = true;
+        hcfg.recv_wait_timeout = 10; // Firmware uploads stream for ~15 s
 
-        if (httpd_start(&s_httpd, &hcfg) == ESP_OK)
+        if (httpd_start(&s_httpd, &hcfg) != ESP_OK)
         {
-            const httpd_uri_t uri_root = {.uri = "/", .method = HTTP_GET, .handler = http_root_handler, .user_ctx = NULL};
-            const httpd_uri_t uri_scan = {.uri = "/scan", .method = HTTP_GET, .handler = http_scan_handler, .user_ctx = NULL};
-            const httpd_uri_t uri_cfg = {.uri = "/config", .method = HTTP_GET, .handler = http_config_handler, .user_ctx = NULL};
-            const httpd_uri_t uri_save = {.uri = "/save", .method = HTTP_POST, .handler = http_save_handler, .user_ctx = NULL};
-            httpd_register_uri_handler(s_httpd, &uri_root);
-            httpd_register_uri_handler(s_httpd, &uri_scan);
-            httpd_register_uri_handler(s_httpd, &uri_cfg);
-            httpd_register_uri_handler(s_httpd, &uri_save);
-            httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, http_captive_redirect_handler);
+            s_httpd = NULL;
+            ESP_LOGE(TAG, "Failed to start web server");
+            return;
         }
-        else
-        {
-            ESP_LOGE(TAG, "Failed to start setup web server");
-        }
+        const httpd_uri_t uris[] = {
+            {.uri = "/", .method = HTTP_GET, .handler = http_root_handler, .user_ctx = NULL},
+            {.uri = "/scan", .method = HTTP_GET, .handler = http_scan_handler, .user_ctx = NULL},
+            {.uri = "/config", .method = HTTP_GET, .handler = http_config_handler, .user_ctx = NULL},
+            {.uri = "/save", .method = HTTP_POST, .handler = http_save_handler, .user_ctx = NULL},
+            {.uri = "/update", .method = HTTP_POST, .handler = http_update_handler, .user_ctx = NULL},
+            {.uri = "/version", .method = HTTP_GET, .handler = http_version_handler, .user_ctx = NULL},
+        };
+        for (const httpd_uri_t &u : uris)
+            httpd_register_uri_handler(s_httpd, &u);
+        httpd_register_err_handler(s_httpd, HTTPD_404_NOT_FOUND, http_not_found_handler);
+        ESP_LOGI(TAG, "Web server on (%s%s%s)", s_web_portal ? "setup portal" : "",
+                 s_web_portal && s_web_lan ? ", " : "", s_web_lan ? "home network, USB power" : "");
     }
+    else if (!want && s_httpd && !ota_update_blocks_sleep())
+    {
+        httpd_stop(s_httpd);
+        s_httpd = NULL;
+        ESP_LOGI(TAG, "Web server off");
+    }
+}
 
+static void web_set(bool *flag, bool value)
+{
+    xSemaphoreTake(s_web_lock, portMAX_DELAY);
+    *flag = value;
+    web_apply_locked();
+    xSemaphoreGive(s_web_lock);
+}
+
+// Wanted on the home network: on USB power, online, and allowed by the setting.
+static bool web_lan_wanted(void)
+{
+    return wp_web_on_lan(wand_settings_get()->web_on_usb, battery_fg_is_vbus_present(), wifi_supervisor_is_connected());
+}
+
+// Follows USB power and the connection. USB power has no event, so it is
+// polled: every 5 s on USB (the CPU doesn't light-sleep then anyway), every
+// 60 s on battery. While offline it waits on the connection event instead.
+static void web_ctl_task(void *arg)
+{
+    (void)arg;
+    for (;;)
+    {
+        web_set(&s_web_lan, web_lan_wanted());
+        TickType_t poll = pdMS_TO_TICKS(battery_fg_is_vbus_present() ? 5000 : 60000);
+        if (!wifi_supervisor_is_connected())
+            wifi_supervisor_wait_connected(poll);
+        else
+            vTaskDelay(poll);
+    }
+}
+
+// =========================================================================
+// Portal services (switched on/off by the supervisor)
+// =========================================================================
+static void portal_services_start(void)
+{
+    web_set(&s_web_portal, true);
     if (!s_dns_task_hdl)
     {
         s_dns_running = true;
@@ -584,11 +741,7 @@ static void portal_services_start(void)
 static void portal_services_stop(void)
 {
     s_dns_running = false;
-    if (s_httpd)
-    {
-        httpd_stop(s_httpd);
-        s_httpd = NULL;
-    }
+    web_set(&s_web_portal, false);
     // Wait for the DNS task to release port 53 so a re-open can bind it again.
     for (int i = 0; i < 20 && s_dns_task_hdl; i++)
         vTaskDelay(pdMS_TO_TICKS(50));
@@ -609,6 +762,8 @@ esp_err_t wifi_mgr_init(bool force_portal)
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
+    s_web_lock = xSemaphoreCreateMutex();
+    configASSERT(s_web_lock != NULL);
     s_sta_netif = esp_netif_create_default_wifi_sta();
     s_ap_netif = esp_netif_create_default_wifi_ap();
     apply_optional_static_ip(s_sta_netif);
@@ -624,8 +779,16 @@ esp_err_t wifi_mgr_init(bool force_portal)
     };
     err = wifi_supervisor_start(cfg->wifi_ssid, cfg->wifi_pass, force_portal, s_sta_netif, s_ap_netif, &ops);
     if (err == ESP_OK)
+    {
         s_initialized = true;
+        xTaskCreatePinnedToCore(web_ctl_task, "web_ctl", 3072, NULL, 2, NULL, 0);
+    }
     return err;
+}
+
+bool wifi_mgr_web_keeps_awake(void)
+{
+    return wp_web_keeps_awake(wand_settings_get()->web_on_usb, battery_fg_is_vbus_present());
 }
 
 bool wifi_mgr_wait_connected(TickType_t timeout_ticks) { return wifi_supervisor_wait_connected(timeout_ticks); }
@@ -634,7 +797,13 @@ bool wifi_mgr_is_portal_active(void)                   { return wifi_supervisor_
 int wifi_mgr_get_rssi(void)                            { return wifi_supervisor_get_rssi(); }
 void wifi_mgr_prepare_deep_sleep(void)                 { wifi_supervisor_stop_for_sleep(); }
 void wifi_mgr_notify_pickup(void)                      { wifi_supervisor_notify_pickup(); }
-void wifi_mgr_set_app_busy(bool busy)                  { wifi_supervisor_set_app_busy(busy); }
+static volatile bool s_app_busy = false;
+void wifi_mgr_set_app_busy(bool busy)
+{
+    s_app_busy = busy;
+    wifi_supervisor_set_app_busy(busy);
+}
+bool wifi_mgr_is_app_busy(void) { return s_app_busy; }
 void wifi_mgr_request_portal(void)                     { wifi_supervisor_request_portal(); }
 void wifi_mgr_get_stats(wifi_mgr_stats_t *out)         { wifi_supervisor_get_stats(out); }
 void wifi_mgr_set_change_callback(void (*cb)(void))    { wifi_supervisor_set_change_callback(cb); }

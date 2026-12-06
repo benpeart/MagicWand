@@ -17,6 +17,7 @@
 #include "inference_task.h"
 #include "ha_task.h"
 #include "wifi_capture_task.h"
+#include "ota_update.h"
 
 // =========================================================================
 // Firmware Build Mode
@@ -120,6 +121,11 @@ extern "C" void app_main(void)
 
     // 3. Start networking (both firmware modes); non-blocking.
     ESP_ERROR_CHECK(wifi_mgr_init(false));
+
+    // Firmware updates: confirms a just-uploaded firmware once it is back online,
+    // or rolls it back. Healthy = MQTT too in live mode. (Uploads arrive through
+    // the web server in wifi_mgr.)
+    ota_update_start(WAND_CAPTURE_MODE == 0);
 
     // 4. Start mode-specific downstream tasks.
 #if WAND_CAPTURE_MODE

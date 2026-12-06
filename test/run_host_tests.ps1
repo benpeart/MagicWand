@@ -1,6 +1,7 @@
 # Builds and runs every host (PC) unit test with MSVC from Visual Studio 2022
 # Build Tools, then exits non-zero if any test fails. Run before flashing after
-# changing wifi_policy.c, imu_cal_guide.c, settings_rules.c or gesture_normalize.cpp.
+# changing wifi_policy.c, imu_cal_guide.c, settings_rules.c, gesture_normalize.cpp
+# or ota_image.c, tools/upload_firmware.ps1, partitions.csv or sdkconfig.defaults.
 #
 # Usage (any PowerShell, from anywhere):  .\test\run_host_tests.ps1
 # Why a script: MSVC only works inside a "Developer" environment, which this

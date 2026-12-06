@@ -19,6 +19,7 @@
 #include "led_status.h"
 #include "haptic.h"
 #include "battery_fg.h"
+#include "ota_update.h"
 #include "wifi_mgr.h"
 #include "ha_task.h"
 #include "imu_cal_guide.h"
@@ -363,6 +364,15 @@ static void enter_deep_sleep(void)
     if (wifi_mgr_is_portal_active())
     {
         ESP_LOGD(TAG, "Deep sleep deferred while Wi-Fi provisioning portal is active");
+        return;
+    }
+
+    // Nor during a firmware upload, while a new firmware is still unconfirmed
+    // (a reset then would roll it back), or on USB power while the web pages
+    // are offered on the home network (so the wand can be reached).
+    if (ota_update_blocks_sleep() || wifi_mgr_web_keeps_awake())
+    {
+        ESP_LOGD(TAG, "Deep sleep deferred (firmware update or web access on USB power)");
         return;
     }
 

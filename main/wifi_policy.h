@@ -221,6 +221,19 @@ bool wp_roam_allowed(uint32_t now_s, uint32_t last_roam_s, uint32_t min_interval
 // every few seconds. The configured threshold is restored on the next (re)connect.
 int8_t wp_threshold_after_failed_search(int8_t current_threshold);
 
+// -------------------------------------------------------------------------
+// Web server on the home network (settings page + firmware upload)
+// -------------------------------------------------------------------------
+// The server runs for the setup portal, and also on the home network while
+// on USB power and online with "Web access on USB power" on. Never on battery
+// alone: waiting for a browser would keep the wand awake.
+bool wp_web_on_lan(bool web_on_usb, bool usb_power, bool online);
+
+// Deep sleep is held off while web access could be wanted (on USB power with
+// the setting on), so the page and uploads can reach the wand. Online or not:
+// it may be reconnecting.
+bool wp_web_keeps_awake(bool web_on_usb, bool usb_power);
+
 #ifdef __cplusplus
 }
 #endif

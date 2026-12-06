@@ -52,6 +52,12 @@ bool sr_valid_hostname(const char *s);
 // optional :port (1-65535) and optional path. Max 127 characters.
 bool sr_valid_mqtt_uri(const char *s);
 
+// Checks an HTTP "Authorization: Basic ..." header value against password
+// (any user name). Guards the wand's web pages and firmware upload on the home
+// network. The comparison takes the same time however much of a guess is
+// right, so timing doesn't leak the password.
+bool sr_basic_auth_matches(const char *header, const char *password);
+
 // Decimal integer within [min, max], optional leading '-', nothing else.
 bool sr_parse_int(const char *s, int32_t min, int32_t max, int32_t *out);
 

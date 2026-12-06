@@ -75,6 +75,13 @@ void wifi_mgr_notify_pickup(void);
 // gesture_task: a spell is being cast/captured or the IMU is calibrating.
 // Defers roaming scans (which briefly interrupt traffic) and the reboot repair.
 void wifi_mgr_set_app_busy(bool busy);
+// Last value given to wifi_mgr_set_app_busy(): true while a spell is being
+// drawn. A firmware update waits for false before restarting.
+bool wifi_mgr_is_app_busy(void);
+
+// True while the wand should stay awake so its web pages can be reached: on USB
+// power with "Web access on USB power" on. gesture_task skips deep sleep then.
+bool wifi_mgr_web_keeps_awake(void);
 
 // Opens the setup portal now (Home Assistant "Start Wi-Fi setup" button),
 // keeping the current connection up while it is open.

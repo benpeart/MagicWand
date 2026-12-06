@@ -144,6 +144,23 @@ static void test_hostname(void)
     CHECK(!sr_valid_hostname("wand.local")); // A name, not a domain
 }
 
+static void test_basic_auth(void)
+{
+    printf("basic auth\n");
+    // "wand:magicwand", "anyone:magicwand", "wand:magicwan", "wand:magicwandX", "nocolon"
+    CHECK(sr_basic_auth_matches("Basic d2FuZDptYWdpY3dhbmQ=", "magicwand"));
+    CHECK(sr_basic_auth_matches("Basic YW55b25lOm1hZ2ljd2FuZA==", "magicwand")); // Any user name
+    CHECK(!sr_basic_auth_matches("Basic d2FuZDptYWdpY3dhbg==", "magicwand"));    // Prefix of the password
+    CHECK(!sr_basic_auth_matches("Basic d2FuZDptYWdpY3dhbmRY", "magicwand"));    // Password plus extra
+    CHECK(!sr_basic_auth_matches("Basic bm9jb2xvbg==", "magicwand"));            // No user:pass separator
+    CHECK(!sr_basic_auth_matches("Bearer d2FuZDptYWdpY3dhbmQ=", "magicwand"));
+    CHECK(!sr_basic_auth_matches("Basic not*base64", "magicwand"));
+    CHECK(!sr_basic_auth_matches("Basic d2FuZDptYWdpY3dhbmQ", "magicwand"));     // Missing padding
+    CHECK(!sr_basic_auth_matches("", "magicwand"));
+    CHECK(!sr_basic_auth_matches(NULL, "magicwand"));
+    CHECK(sr_basic_auth_matches("Basic d2FuZDpwYXNzOndpdGg6Y29sb25z", "pass:with:colons")); // Only the first ':' splits
+}
+
 static void test_int(void)
 {
     printf("int\n");
@@ -169,6 +186,7 @@ int main(void)
     test_static_set();
     test_host_and_uri();
     test_hostname();
+    test_basic_auth();
     test_int();
     printf("%d checks, %d failures\n", s_checks, s_failures);
     return s_failures ? 1 : 0;

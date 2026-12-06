@@ -55,6 +55,9 @@ typedef struct
     // Training capture server
     char cap_host[64];
     int32_t cap_port;
+    // Web pages (settings + firmware upload) on the home network while on USB
+    // power, behind the portal password. See docs/ota_updates.md.
+    bool web_on_usb;
 } wand_settings_t;
 
 // Loads the snapshot from NVS (after wand_stats_init() has initialized NVS).

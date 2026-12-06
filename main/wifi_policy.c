@@ -355,3 +355,16 @@ int8_t wp_threshold_after_failed_search(int8_t current_threshold)
     int t = (int)current_threshold - 5;
     return (int8_t)(t < -90 ? -90 : t);
 }
+
+// =========================================================================
+// Web server on the home network
+// =========================================================================
+bool wp_web_on_lan(bool web_on_usb, bool usb_power, bool online)
+{
+    return web_on_usb && usb_power && online;
+}
+
+bool wp_web_keeps_awake(bool web_on_usb, bool usb_power)
+{
+    return web_on_usb && usb_power;
+}

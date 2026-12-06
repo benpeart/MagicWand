@@ -203,6 +203,16 @@ menu "Magic Wand Settings (defaults)"
                 joins it can change every setting, so change it (here or per wand in
                 the portal). The build fails if it is not 8-63 characters.
 
+        config WAND_WEB_ON_USB
+            bool "Serve the wand's web pages on the home network while on USB power"
+            default y
+            help
+                While plugged into USB power and online, the wand serves its
+                settings page and firmware upload at http://<wand IP>/, behind the
+                portal password, and stays awake so it can be reached. On battery
+                the pages are off and the wand sleeps as usual. See
+                docs/ota_updates.md.
+
         config WAND_PORTAL_TIMEOUT_MIN
             int "Default setup portal idle timeout (minutes)"
             range 1 60

@@ -18,7 +18,24 @@ CONFIG_ESPTOOLPY_OCT_FLASH=n
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
-CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE=y
+
+#
+# Firmware updates over Wi-Fi (docs/ota_updates.md)
+#
+# Two app slots (partitions.csv) instead of one large one.
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
+# A new firmware that doesn't confirm itself on first boot is rolled back.
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+# Only images signed with secure_boot_signing_key.pem (never committed) are
+# accepted by the firmware upload. Without hardware Secure Boot, USB flashing still works,
+# so a lost key only costs one USB reflash with a new key.
+CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
+CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
+CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
+CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y
+CONFIG_SECURE_BOOT_SIGNING_KEY="secure_boot_signing_key.pem"
 
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_QUAD=y

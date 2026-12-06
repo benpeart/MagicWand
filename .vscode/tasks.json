@@ -10,6 +10,25 @@
             "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/test/run_host_tests.ps1"],
             "group": { "kind": "test", "isDefault": true },
             "problemMatcher": ["$msCompile"]
+        },
+        {
+            // Ctrl+Shift+P -> "Tasks: Run Task". Uploads build/magic_wand.bin to a
+            // wand on USB power over Wi-Fi; asks for the setup-portal password.
+            // Build first (ESP-IDF: Build, or idf.py build). docs/ota_updates.md.
+            "label": "Upload firmware to wand (Wi-Fi)",
+            "type": "shell",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/tools/upload_firmware.ps1",
+                     "-Wand", "${input:wandAddress}"],
+            "problemMatcher": []
+        }
+    ],
+    "inputs": [
+        {
+            "id": "wandAddress",
+            "type": "promptString",
+            "description": "Wand IP address or hostname",
+            "default": "192.168.2.71"
         }
     ]
 }
