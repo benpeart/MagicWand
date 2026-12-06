@@ -152,6 +152,16 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=8
 CONFIG_ESP_TASK_WDT_PANIC=y
 CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
 
+# Every crash (including those reboots) is saved to the coredump partition, so
+# a sealed wand can say what went wrong: Home Assistant shows a one-line
+# summary ("Last crash", crash_report.cpp) and the full dump can be read over
+# USB. ELF format is what the summary is read from. The dump is checked when
+# the summary is first needed, not at every boot, so wakes stay fast.
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+CONFIG_ESP_COREDUMP_CHECK_BOOT=n
+
 # =========================================================================
 # Console and logging
 # =========================================================================

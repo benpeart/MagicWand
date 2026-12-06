@@ -29,6 +29,8 @@ $flash = 8MB
 Test-Case 'nvs keeps offset 0x9000 and size 0x6000 (settings survive reflashing)' `
     ($rows.nvs -and $rows.nvs.Offset -eq 0x9000 -and $rows.nvs.Size -eq 0x6000)
 Test-Case 'otadata present (0x2000)' ($rows.otadata -and $rows.otadata.SubType -eq 'ota' -and $rows.otadata.Size -eq 0x2000)
+Test-Case 'coredump partition, at least 64 KB (crashes are saved for Home Assistant)' `
+    ($rows.coredump -and $rows.coredump.Type -eq 'data' -and $rows.coredump.SubType -eq 'coredump' -and $rows.coredump.Size -ge 64KB)
 Test-Case 'two app slots, ota_0 and ota_1' ($rows.ota_0 -and $rows.ota_1 -and $rows.ota_0.Type -eq 'app' -and $rows.ota_1.Type -eq 'app')
 if ($rows.ota_0 -and $rows.ota_1) {
     Test-Case 'slots are the same size' ($rows.ota_0.Size -eq $rows.ota_1.Size)
@@ -65,6 +67,9 @@ Test-Case 'no Wi-Fi or MQTT password in sdkconfig.defaults' `
 foreach ($opt in 'CONFIG_ESP_TASK_WDT_PANIC=y', 'CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y') {
     Test-Case "$opt (a hang or overflow reboots the wand)" ($defaults -contains $opt)
 }
+foreach ($opt in 'CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y', 'CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y') {
+    Test-Case "$opt (crashes are saved and summarised)" ($defaults -contains $opt)
+}
 
 # The retail overlay may drop logging, never safety: a sealed wand has to
 # recover by itself. The console itself stays, so a crash report still
@@ -75,9 +80,9 @@ if (Test-Path $retailPath) {
     $retail = Get-Content $retailPath | Where-Object { $_ -match '^\s*CONFIG_|is not set' }
     $unsafe = '^(# )?CONFIG_(FREERTOS_CHECK_STACKOVERFLOW|COMPILER_OPTIMIZATION_ASSERTIONS|ESP_INT_WDT|ESP_TASK_WDT|' +
               'ESP_SYSTEM_PANIC|BOOTLOADER_APP_ROLLBACK|SECURE_|PARTITION_TABLE|ESPTOOLPY_FLASH|SPIRAM_MODE|' +
-              'ESP_CONSOLE_)'
+              'ESP_CONSOLE_|ESP_COREDUMP)'
     $bad = $retail | Where-Object { $_ -match $unsafe }
-    Test-Case 'leaves safety checks, watchdogs, rollback, signing, the console and the flash layout alone' (-not $bad) "($($bad -join '; '))"
+    Test-Case 'leaves safety checks, watchdogs, crash dumps, rollback, signing, the console and the flash layout alone' (-not $bad) "($($bad -join '; '))"
     Test-Case 'no Wi-Fi or MQTT password in sdkconfig.retail' `
         (-not ($retail | Where-Object { $_ -match '^CONFIG_WAND_(WIFI|MQTT)_PASSWORD="[^"]+"' }))
 }

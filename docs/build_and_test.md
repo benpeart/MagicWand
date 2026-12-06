@@ -15,7 +15,8 @@ The parts of the firmware that don't touch hardware are compiled with your PC's 
 | `imu_cal_guide` | `main/imu_cal_guide.c` | Guided calibration: pose capture, drift, rest, accuracy and timeout handling (31 checks) |
 | `settings_rules` | `main/settings_rules.c` | Every setup-portal field rule: device IDs, passwords, host names, MQTT URIs, IPv4 and static-IP sets, and the web-page password check (110 checks) |
 | `ota_image` | `main/ota_image.c` | Firmware uploads: slot size, file type, project name and version read from the image header, and the `/version` reply (35 checks) |
-| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `sdkconfig.retail`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, rollback and image signing on, the signing key never tracked by git; the retail build never turns off a safety check (needs `pwsh`) |
+| `crash_summary` | `main/crash_summary.c` | The *Last crash* line in Home Assistant: exception names, saved reasons, backtrace trimmed to fit 255 characters with the build ID always kept, and text that can't break the diagnostics JSON (20 checks) |
+| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `sdkconfig.retail`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, a coredump partition and crash saving on, rollback and image signing on, the signing key never tracked by git; the retail build never turns off a safety check (needs `pwsh`) |
 | `upload_firmware_tool` | `tools/upload_firmware.ps1` | Runs the upload tool against a mock wand: confirmed, rolled back, the same two for a rebuild of the version already running, wrong password, refused image, busy, unreachable (about 1 min; needs `pwsh`) |
 
 ### Windows (Visual Studio 2022 Build Tools / MSVC)
@@ -26,7 +27,7 @@ Prerequisites: [setup §1B](setup_and_configuration.md#b-host-compiler-unit-test
   ```powershell
   .\test\run_host_tests.ps1
   ```
-  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 7`, and exits non-zero if anything fails.
+  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 8`, and exits non-zero if anything fails.
 * **VS Code:** `Ctrl+Shift+P` → **Tasks: Run Test Task** runs the same script. With the **CMake Tools** extension, `.vscode/settings.json` points it at `test/` (not the ESP-IDF project in the repo root). Select the kit **Visual Studio Build Tools 2022 Release - amd64** once; after that the **Testing** panel lists and runs each suite, and you can set breakpoints in the code under test and debug it with the MSVC debugger.
 
 ### Linux / macOS
@@ -87,7 +88,31 @@ For finished wands that are handed over, build with `sdkconfig.retail` on top of
 .\tools\upload_firmware.ps1 -Wand <IP> -Bin build-retail\magic_wand.bin
 ```
 
+Keep `build-retail\magic_wand.elf` for every retail build you hand over: it is what decodes that build's crash reports (below).
+
 The retail build lives in `build-retail/` with its own `sdkconfig`, regenerated on every build, so it always matches the two defaults files and never touches the development `sdkconfig`. Its silent bootloader only arrives with a USB flash (`idf.py -B build-retail -D SDKCONFIG=build-retail/sdkconfig -p COMx flash`); a Wi-Fi upload replaces just the app, which is fine.
+
+### Crash Reports
+
+Every crash, including a hung task the watchdog catches, is saved to the `coredump` partition before the wand reboots. Home Assistant's **Last crash** diagnostic then shows one line, for example:
+
+```
+StoreProhibited in main at 0x4200f3e7; backtrace 0x4200f3e7 0x420dcfd7 0x403809ed; build 356d78f3
+```
+
+That is what went wrong, in which task, where, and which build: `build` is the start of the ELF file's SHA-256 (`(Get-FileHash build\magic_wand.elf).Hash`). It stays until the next crash replaces it, and *Last reset reason* says whether the latest restart was a crash (`panic`, `task_watchdog`, ...). To turn the addresses into source lines, either decode them with that build's ELF:
+
+```powershell
+xtensa-esp32s3-elf-addr2line -pfC -e build\magic_wand.elf 0x4200f3e7 0x420dcfd7
+```
+
+or plug the wand in and read the whole dump (every task's stack and variables):
+
+```powershell
+idf.py -p COMx coredump-info      # coredump-debug opens GDB on it
+```
+
+Wands updated only over Wi-Fi from before 2.3.8 show `not saved (needs one USB flash)`: the partition is added by `partitions.csv`, which only a USB flash installs. To clear a saved crash, erase the partition: `python -m esptool --chip esp32s3 -p COMx erase_region 0x620000 0x20000`.
 
 ---
 

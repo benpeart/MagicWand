@@ -9,6 +9,8 @@
 #include "wand_stats.h"
 #include "wifi_policy.h"
 #include "wand_settings.h"
+#include "crash_report.h"
+#include "crash_summary.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -146,6 +148,7 @@ static const diag_entity_t DIAG_ENTITIES[] = {
     {"sensor", "boots", "Boots", NULL, NULL, "total_increasing", "mdi:power"},
     {"sensor", "wakes", "Wakes", NULL, NULL, "total_increasing", "mdi:sleep-off"},
     {"sensor", "reset_reason", "Last reset reason", NULL, NULL, NULL, "mdi:restart"},
+    {"sensor", "last_crash", "Last crash", NULL, NULL, NULL, "mdi:bug"},
     {"sensor", "min_free_heap", "Minimum free heap", "B", "data_size", "measurement", NULL},
     {"sensor", "led_driver", "LED driver", NULL, NULL, NULL, "mdi:led-on"},
     // IMU and spells
@@ -384,7 +387,7 @@ static int publish_diag(void)
     else
         snprintf(imu_acc, sizeof(imu_acc), "null");
 
-    static char payload[1024];
+    static char payload[1024 + CRASH_SUMMARY_MAX];
     snprintf(payload, sizeof(payload),
              "{\"rssi\":%d,\"wifi_state\":\"%s\",\"bssid\":\"%02x:%02x:%02x:%02x:%02x:%02x\","
              "\"channel\":%u,\"ip\":\"%s\",\"connect_ms\":%" PRIu32 ",\"reconnects\":%" PRIu32 ","
@@ -392,7 +395,7 @@ static int publish_diag(void)
              "\"rebooted_for_repair\":%s,"
              "\"voltage\":%s,\"charge_rate\":%s,\"charging\":%s,"
              "\"uptime_s\":%" PRIu32 ",\"boots\":%" PRIu32 ",\"wakes\":%" PRIu32 ","
-             "\"reset_reason\":\"%s\",\"min_free_heap\":%" PRIu32 ",\"led_driver\":\"%s\","
+             "\"reset_reason\":\"%s\",\"last_crash\":\"%s\",\"min_free_heap\":%" PRIu32 ",\"led_driver\":\"%s\","
              "\"imu\":\"%s\",\"imu_accuracy\":%s,\"imu_errors\":%" PRIu32 ",\"cal_result\":\"%s\","
              "\"spells_cast\":%" PRIu32 ",\"spells_rejected\":%" PRIu32 "}",
              (int)w.rssi, w.state ? w.state : "unknown",
@@ -402,7 +405,7 @@ static int publish_diag(void)
              w.rebooted_for_repair ? "true" : "false",
              volts_str, crate_str, battery_fg_is_vbus_present() ? "true" : "false",
              (uint32_t)(esp_timer_get_time() / 1000000LL), st.boots, st.wakes,
-             wand_stats_reset_reason_str(), (uint32_t)esp_get_minimum_free_heap_size(),
+             wand_stats_reset_reason_str(), crash_report_summary(), (uint32_t)esp_get_minimum_free_heap_size(),
              led_status_hw_state(),
              g.imu_state, imu_acc, g.imu_timeouts, wand_stats_cal_result_str(st.cal_result),
              st.spells_cast, st.spells_rejected);

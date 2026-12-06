@@ -9,4 +9,7 @@ otadata,  data, ota,     0xf000,   0x2000
 phy_init, data, phy,     0x11000,  0x1000
 ota_0,    app,  ota_0,   0x20000,  0x300000
 ota_1,    app,  ota_1,   0x320000, 0x300000
-# 0x620000-0x800000 (1.9 MB) is unused, left for later.
+# The last crash, saved by the panic handler: summarised in Home Assistant
+# ("Last crash"), decoded over USB with idf.py coredump-info.
+coredump, data, coredump, 0x620000, 0x20000
+# 0x640000-0x800000 (1.75 MB) is unused, left for later.

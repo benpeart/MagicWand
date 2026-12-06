@@ -25,6 +25,9 @@ idf_component_register(
         app_update
         esp_app_format
         bootloader_support
+        # Last crash summary for Home Assistant (crash_report.cpp)
+        espcoredump
+        esp_partition
 
         # Third-party libs
         esp-tflite-micro

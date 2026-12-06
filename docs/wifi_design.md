@@ -258,13 +258,14 @@ The wand sleeps most of the time, so diagnostics are published as **one retained
 | Power | Charging (USB present) | Binary sensor |
 | System | Firmware version | In the HA device info (already) |
 | System | Uptime, boot count, last reset reason (incl. supervisor reboots, brownout, watchdog) | Spots crashes and brownouts on a worn battery |
+| System | Last crash: exception, task, address, backtrace, build (from the saved core dump) | Says what crashed on a sealed wand |
 | System | Wakes from deep sleep (count) | Shows how often the wand is picked up |
 | System | Minimum free heap | Catches leaks before they crash |
 | IMU | Sensor state (`starting` / `ok` / `stalled` / `not_found`), report timeouts, rotation-vector accuracy (0–3) | A missing or miswired BNO085, mechanical shock, or calibration drift |
 | Spells | Cast / rejected counts (persisted) | Recognition quality over time |
 | LED | LED driver OK / fault | Missing LP5813 or a config error |
 
-**As implemented** (`main/ha_task.cpp`): the diag document carries `rssi`, `wifi_state`, `bssid`, `channel`, `ip`, `connect_ms`, `reconnects`, `roams`, `wifi_restarts` (rungs 3–5), `last_disc`, `rebooted_for_repair`, `voltage`, `charge_rate`, `charging`, `uptime_s`, `boots`, `wakes`, `reset_reason`, `min_free_heap`, `led_driver`, `imu` (state), `imu_accuracy`, `imu_errors` (report timeouts), `cal_result`, `spells_cast` and `spells_rejected`. Battery % keeps its own retained topic. Bursts of events are coalesced to at most one diag message every 2 s. Discovery is retained and re-sent only when its content changes (hash stored in NVS, e.g. after a firmware update) or when Home Assistant announces a restart on `homeassistant/status`, so a normal wake publishes no discovery traffic.
+**As implemented** (`main/ha_task.cpp`): the diag document carries `rssi`, `wifi_state`, `bssid`, `channel`, `ip`, `connect_ms`, `reconnects`, `roams`, `wifi_restarts` (rungs 3–5), `last_disc`, `rebooted_for_repair`, `voltage`, `charge_rate`, `charging`, `uptime_s`, `boots`, `wakes`, `reset_reason`, `last_crash`, `min_free_heap`, `led_driver`, `imu` (state), `imu_accuracy`, `imu_errors` (report timeouts), `cal_result`, `spells_cast` and `spells_rejected`. Battery % keeps its own retained topic. Bursts of events are coalesced to at most one diag message every 2 s. Discovery is retained and re-sent only when its content changes (hash stored in NVS, e.g. after a firmware update) or when Home Assistant announces a restart on `homeassistant/status`, so a normal wake publishes no discovery traffic.
 
 **Commands from HA (button entities).** The wand is asleep most of the time, so commands go out with QoS 1 to `wand/<device_id>/cmd`, and the wand uses a **persistent MQTT session** (`clean_session = false`, fixed client ID). The broker then holds a button press until the next pickup, and the wand acts on it once it is awake and idle.
 

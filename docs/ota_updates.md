@@ -42,7 +42,7 @@ The partition table changed from one large app to two OTA slots, so the first fl
 idf.py -p COMx flash
 ```
 
-`nvs` keeps its old offset and size, so Wi-Fi, Home Assistant and portal settings, known access points and statistics survive. Every later update can go over Wi-Fi.
+`nvs` keeps its old offset and size, so Wi-Fi, Home Assistant and portal settings, known access points and statistics survive. Every later update can go over Wi-Fi. Version 2.3.8 added a `coredump` partition (crash reports, [Build and Test](build_and_test.md#crash-reports)) in space that was unused, so a wand set up earlier needs this USB flash once more to get it; until then everything else works and *Last crash* reads `not saved (needs one USB flash)`.
 
 ### 2.3 Wand settings
 

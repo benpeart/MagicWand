@@ -134,7 +134,7 @@ The wand uses MQTT discovery, so it appears automatically as a device named **Ma
 | Battery | Sensor | State of charge (%) |
 | Calibrate IMU | Button | Starts the guided calibration (§3) |
 | Start WiFi setup | Button | Opens the setup portal while connected (§2A) |
-| ~26 diagnostics | Sensors / binary sensors | Wi-Fi (RSSI, access point, channel, IP, connect time, reconnects, roams, driver restarts, last disconnect reason), power (voltage, charge rate, USB power), system (uptime, boots, wakes, reset reason, free heap, LED driver), IMU (state: `ok` / `stalled` / `not_found`, accuracy, report timeouts, calibration result) and spell counts. Full list: [Wi-Fi Design](wifi_design.md) §11 |
+| ~27 diagnostics | Sensors / binary sensors | Wi-Fi (RSSI, access point, channel, IP, connect time, reconnects, roams, driver restarts, last disconnect reason), power (voltage, charge rate, USB power), system (uptime, boots, wakes, reset reason, last crash, free heap, LED driver), IMU (state: `ok` / `stalled` / `not_found`, accuracy, report timeouts, calibration result) and spell counts. Full list: [Wi-Fi Design](wifi_design.md) §11 |
 
 All values are **retained** on the broker, so Home Assistant shows the last known values while the wand sleeps. Topics are under `wand/<device ID>/` (`spell`, `battery`, `diag`, `status`, `cmd`). If you change the device ID in the portal, the wand removes the entities it created under the old ID.
 

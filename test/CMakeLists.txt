@@ -53,6 +53,9 @@ wand_host_test(gesture_normalize
 wand_host_test(ota_image
     SOURCES ${MAIN_DIR}/ota_image.c test_ota_image_host.c)
 
+wand_host_test(crash_summary
+    SOURCES ${MAIN_DIR}/crash_summary.c test_crash_summary_host.c)
+
 # PowerShell checks (need pwsh 7): the firmware-upload tool against a mock
 # wand, and the partition/rollback/signing configuration updates depend on.
 find_program(PWSH_EXE pwsh)
