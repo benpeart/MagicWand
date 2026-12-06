@@ -39,7 +39,7 @@ Firmware hardware options live in `idf.py menuconfig` → **Magic Wand Hardware*
 | `IO7` | Right edge (bottom) | Haptic MOSFET gate | Haptic MOSFET gate | Held LOW in deep sleep |
 | `IO8` / `IO9` | Right edge | — (fuel gauge only) | I2C `SDA` / `SCL` to LP5813 (shared with onboard MAX17048) | OMGS3 has 10 kΩ pull-ups onboard |
 | `IO3` | Left edge | Spare (strapping pin) | Spare (strapping pin), no connection | Avoid |
-| `IO43` / `IO44` | Left edge (bottom) | UART0 `TX` / `RX` console | Test pads | 921600 bps |
+| `IO43` / `IO44` | Left edge (bottom) | UART0 `TX` / `RX` (unused; the console is native USB) | Test pads | Free for debugging if the console is moved back to UART |
 | `IO0` | End-pad row | — | BOOT test pad / optional button | Strapping pin |
 | `RESET` | End-pad row | — | RESET test pad / optional button | |
 | `3V3 EN` | Left edge (top) | Reed switch to `GND` | DRV5032FC `OUT` | Pulled up onboard (100 kΩ to the battery side) |

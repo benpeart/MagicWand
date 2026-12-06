@@ -62,6 +62,25 @@ foreach ($opt in 'CONFIG_PARTITION_TABLE_CUSTOM=y',
 }
 Test-Case 'no Wi-Fi or MQTT password in sdkconfig.defaults' `
     (-not ($defaults | Where-Object { $_ -match '^CONFIG_WAND_(WIFI|MQTT)_PASSWORD="[^"]+"' }))
+foreach ($opt in 'CONFIG_ESP_TASK_WDT_PANIC=y', 'CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y') {
+    Test-Case "$opt (a hang or overflow reboots the wand)" ($defaults -contains $opt)
+}
+
+# The retail overlay may drop logging, never safety: a sealed wand has to
+# recover by itself. The console itself stays, so a crash report still
+# prints when a cable is plugged in.
+$retailPath = Join-Path $repo 'sdkconfig.retail'
+if (Test-Path $retailPath) {
+    Write-Host 'sdkconfig.retail'
+    $retail = Get-Content $retailPath | Where-Object { $_ -match '^\s*CONFIG_|is not set' }
+    $unsafe = '^(# )?CONFIG_(FREERTOS_CHECK_STACKOVERFLOW|COMPILER_OPTIMIZATION_ASSERTIONS|ESP_INT_WDT|ESP_TASK_WDT|' +
+              'ESP_SYSTEM_PANIC|BOOTLOADER_APP_ROLLBACK|SECURE_|PARTITION_TABLE|ESPTOOLPY_FLASH|SPIRAM_MODE|' +
+              'ESP_CONSOLE_)'
+    $bad = $retail | Where-Object { $_ -match $unsafe }
+    Test-Case 'leaves safety checks, watchdogs, rollback, signing, the console and the flash layout alone' (-not $bad) "($($bad -join '; '))"
+    Test-Case 'no Wi-Fi or MQTT password in sdkconfig.retail' `
+        (-not ($retail | Where-Object { $_ -match '^CONFIG_WAND_(WIFI|MQTT)_PASSWORD="[^"]+"' }))
+}
 
 # The local sdkconfig wins over the defaults, so check it too when present.
 $local = Join-Path $repo 'sdkconfig'

@@ -18,6 +18,7 @@
 #include "ha_task.h"
 #include "wifi_capture_task.h"
 #include "ota_update.h"
+#include "usb_log.h"
 
 // =========================================================================
 // Firmware Build Mode
@@ -90,6 +91,9 @@ static void configure_power_management(void)
 
 extern "C" void app_main(void)
 {
+    // Logging only on USB power: decided before anything prints, so a wake on
+    // battery writes nothing to a console nobody can read (usb_log.h).
+    usb_log_update();
     ESP_LOGI(TAG, "Entering app_main (mode=%s)",
              WAND_CAPTURE_MODE ? "TRAINING_CAPTURE" : "LIVE_INFERENCE_HA");
 

@@ -74,11 +74,19 @@ static bool validate_input_shape(const TfLiteTensor *t)
 
 static bool tflm_init(void)
 {
-    model = tflite::GetModel(g_model);
-    if (model == NULL || model->version() != TFLITE_SCHEMA_VERSION)
+    // Check the whole model before reading any of it: a placeholder or truncated
+    // model points outside its own bytes, and reading it crashed the wand on
+    // every boot (and so made any update roll back).
+    flatbuffers::Verifier verifier(g_model, (size_t)g_model_len);
+    if (!tflite::VerifyModelBuffer(verifier))
     {
-        ESP_LOGE(TAG, "Invalid TFLite model schema version (got %" PRIu32 ", expected %d)",
-                 model ? model->version() : 0U, TFLITE_SCHEMA_VERSION);
+        ESP_LOGE(TAG, "No valid gesture model in this firmware (%d bytes); spells are off", g_model_len);
+        return false;
+    }
+    model = tflite::GetModel(g_model);
+    if (model->version() != TFLITE_SCHEMA_VERSION)
+    {
+        ESP_LOGE(TAG, "Gesture model schema version %" PRIu32 ", expected %d", model->version(), TFLITE_SCHEMA_VERSION);
         return false;
     }
 

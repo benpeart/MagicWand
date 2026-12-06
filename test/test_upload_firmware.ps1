@@ -37,6 +37,8 @@ function Get-FreePort {
 #   rollback - installs, is offline briefly, boots unconfirmed, then rolls back
 #   reject   - refuses the image (400, like a wrong signature)
 #   busy     - another upload is in progress (409)
+#   late-*   - as confirm/rollback, but the old firmware answers once more
+#              before it restarts (it did on a real wand)
 function Start-MockWand([int]$Port, [string]$Scenario, [string]$Password) {
     Start-ThreadJob -ArgumentList $Port, $Scenario, $Password -ScriptBlock {
         param($Port, $Scenario, $Password)
@@ -74,7 +76,8 @@ function Start-MockWand([int]$Port, [string]$Scenario, [string]$Password) {
                     $data = $ms.ToArray()
                     $log.Add("upload $($data.Length) $($req.ContentType)")
                     $newVer = [Text.Encoding]::ASCII.GetString($data, 48, 32).TrimEnd([char]0)
-                    switch ($Scenario) {
+                    $old = $state.Clone()
+                    switch ($Scenario -replace '^late-', '') {
                         'confirm' {
                             $body = "Installed $newVer; the wand is restarting`n"
                             $pending = @{ project = 'magic_wand'; version = $newVer; partition = 'ota_1'; confirmed = $false; rolled_back = '' }
@@ -90,6 +93,7 @@ function Start-MockWand([int]$Port, [string]$Scenario, [string]$Password) {
                         'reject' { $status = 400; $body = "Image rejected: corrupt, or not signed with this project's key`n" }
                         'busy' { $status = 409; $body = "An upload is already in progress`n" }
                     }
+                    if ($Scenario -like 'late-*') { $after.Insert(0, $old) }
                 } else {
                     $status = 404; $body = "Not found`n"
                 }
@@ -135,11 +139,11 @@ function Test-Case([string]$Name, [bool]$Ok, [string]$Detail) {
 $bin = New-FakeImage '9.9.9'
 $size = (Get-Item $bin).Length
 
-function Invoke-Scenario([string]$Scenario, [string]$WandPassword, [string]$SentPassword) {
+function Invoke-Scenario([string]$Scenario, [string]$WandPassword, [string]$SentPassword, [string]$Image = $bin) {
     $port = Get-FreePort
     $job = Start-MockWand $port $Scenario $WandPassword
     Wait-MockReady $port
-    $r = Invoke-Upload "localhost:$port" $SentPassword $bin
+    $r = Invoke-Upload "localhost:$port" $SentPassword $Image
     $r.Log = @(Stop-MockWand $job $port)
     return $r
 }
@@ -158,6 +162,17 @@ Test-Case 'rollback exits 1' ($r.Code -eq 1) $r.Out
 Test-Case 'rollback is reported, not a timeout' `
     (($r.Out -match "9\.9\.9 couldn't get back online and was rolled back; the wand runs 1\.0\.0") -and
      ($r.Out -notmatch 'did not report back')) $r.Out
+
+# Same version as the wand already runs (a rebuild): only the slot tells the
+# new firmware from the old one, which still answers right after the upload.
+$same = New-FakeImage '1.0.0'
+$r = Invoke-Scenario 'late-confirm' 'secret123' 'secret123' $same
+Test-Case 'same-version update waits for the new slot' `
+    (($r.Code -eq 0) -and ($r.Out -match 'Done: the wand runs 1\.0\.0 from ota_1')) $r.Out
+$r = Invoke-Scenario 'late-rollback' 'secret123' 'secret123' $same
+Test-Case 'same-version rollback is reported' `
+    (($r.Code -eq 1) -and ($r.Out -match "1\.0\.0 couldn't get back online and was rolled back; the wand runs 1\.0\.0 from ota_0")) $r.Out
+Remove-Item $same -ErrorAction SilentlyContinue
 
 $r = Invoke-Scenario 'confirm' 'secret123' 'wrong-pass'
 Test-Case 'wrong password fails' ($r.Code -ne 0) $r.Out

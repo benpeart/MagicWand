@@ -17,6 +17,7 @@
 #include "wifi_policy.h"
 #include "battery_fg.h"
 #include "ota_update.h"
+#include "usb_log.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -716,6 +717,7 @@ static void web_ctl_task(void *arg)
     (void)arg;
     for (;;)
     {
+        usb_log_update(); // Same USB-power poll: logging follows plug/unplug
         web_set(&s_web_lan, web_lan_wanted());
         TickType_t poll = pdMS_TO_TICKS(battery_fg_is_vbus_present() ? 5000 : 60000);
         if (!wifi_supervisor_is_connected())

@@ -12,6 +12,16 @@
             "problemMatcher": ["$msCompile"]
         },
         {
+            // Ctrl+Shift+P -> "Tasks: Run Task". Builds the retail firmware
+            // (sdkconfig.defaults + sdkconfig.retail) into build-retail/.
+            "label": "Build retail firmware",
+            "type": "shell",
+            "command": "pwsh",
+            "args": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "${workspaceFolder}/tools/build_retail.ps1"],
+            "group": "build",
+            "problemMatcher": ["$gcc"]
+        },
+        {
             // Ctrl+Shift+P -> "Tasks: Run Task". Uploads build/magic_wand.bin to a
             // wand on USB power over Wi-Fi; asks for the setup-portal password.
             // Build first (ESP-IDF: Build, or idf.py build). docs/ota_updates.md.

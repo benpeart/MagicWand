@@ -1,0 +1,19 @@
+#
+# Retail build: applied on top of sdkconfig.defaults for wands that are
+# finished and handed over, built with tools/build_retail.ps1 into
+# build-retail/ (its own sdkconfig there; the development sdkconfig is never
+# touched).
+#
+# Only differences from development belong here, and none of them weaken
+# safety: stack-overflow checks, watchdogs, assertions, rollback and image
+# signing stay on (test/test_build_config.ps1 checks this). A failure still
+# reboots the wand cleanly, and Home Assistant shows the reset reason.
+#
+
+# No logging. Nobody reads a handed-over wand's console, and a returned wand
+# is easier to diagnose with the development build over USB. Every log
+# message is compiled out, so the firmware is smaller and never formats text.
+# Crash reports still print on a plugged-in console: they don't go through
+# logging.
+CONFIG_LOG_DEFAULT_LEVEL_NONE=y
+CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y

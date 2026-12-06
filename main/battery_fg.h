@@ -36,6 +36,7 @@ float battery_fg_read_voltage(void);
 float battery_fg_read_charge_rate(void);
 
 // Returns true if 5V VBUS (USB charging/power) is detected on OMGS3 IO33.
+// Works before battery_fg_init() and never logs (usb_log reads it first).
 bool battery_fg_is_vbus_present(void);
 
 // Returns the shared OMGS3 I2C master bus (IO8/IO9, 10 kOhm onboard pull-ups),

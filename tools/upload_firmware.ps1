@@ -54,25 +54,38 @@ try {
 }
 
 # The new firmware must reconnect and confirm itself (or it rolls back after 2 min).
+# It is always installed in the other slot, so the slot, not the version, says
+# which firmware answers: rebuilding the same version is common, and the old
+# firmware may still answer for a moment before it restarts.
 Write-Host 'Waiting for the new firmware to come back online and confirm itself...'
 Start-Sleep -Seconds 5
 $deadline = (Get-Date).AddSeconds(180)
+$restarted = $false
+$last = $null
 while ((Get-Date) -lt $deadline) {
     # Only the request goes in the try: anything thrown inside it is swallowed
     # (the wand is offline while it restarts).
     $v = $null
-    try { $v = Get-WandVersion 3 } catch { }
+    try { $v = Get-WandVersion 3 } catch { $restarted = $true }
     if ($v) {
-        if ($v.version -eq $newVersion -and $v.confirmed) {
+        $last = $v
+        if ($v.partition -ne $before.partition -and $v.version -eq $newVersion -and $v.confirmed) {
             Write-Host "Done: the wand runs $($v.version) from $($v.partition)."
             exit 0
         }
-        if ($v.version -ne $newVersion -and $v.rolled_back -eq $newVersion) {
-            Write-Host "$newVersion couldn't get back online and was rolled back; the wand runs $($v.version)." -ForegroundColor Red
+        # A rollback note left over from an earlier attempt only counts once the
+        # wand has restarted.
+        if ($v.partition -eq $before.partition -and $v.rolled_back -eq $newVersion -and
+            ($restarted -or $before.rolled_back -ne $newVersion)) {
+            Write-Host "$newVersion couldn't get back online and was rolled back; the wand runs $($v.version) from $($v.partition)." -ForegroundColor Red
             exit 1
         }
     }
     Start-Sleep -Seconds 2
 }
-Write-Warning 'The wand did not report back in time (off USB power, or still reconnecting).'
+if ($last -and $last.partition -eq $before.partition) {
+    Write-Host "The new firmware didn't take over: the wand still runs $($last.version) from $($last.partition)." -ForegroundColor Red
+} else {
+    Write-Warning 'The wand did not report back in time (off USB power, or still reconnecting).'
+}
 exit 1

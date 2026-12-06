@@ -61,6 +61,24 @@ static esp_err_t max17048_write_u16(uint8_t reg, uint16_t val)
     return i2c_master_transmit(s_dev_hdl, tx, sizeof(tx), MAX17048_XFER_TIMEOUT_MS);
 }
 
+// USB power sense on IO33 (external divider + pull-down on the OMGS3). Kept
+// separate from the fuel gauge so USB power can be read before anything else
+// starts (usb_log decides whether to log at all), without I2C or log output.
+static void vbus_sense_init(void)
+{
+    static bool s_vbus_ready = false;
+    if (s_vbus_ready)
+        return;
+    gpio_config_t vbus_cfg = {};
+    vbus_cfg.pin_bit_mask = (1ULL << OMGS3_VBUS_SENSE_GPIO);
+    vbus_cfg.mode = GPIO_MODE_INPUT;
+    vbus_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
+    vbus_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
+    vbus_cfg.intr_type = GPIO_INTR_DISABLE;
+    gpio_config(&vbus_cfg);
+    s_vbus_ready = true;
+}
+
 esp_err_t battery_fg_init(void)
 {
     if (s_initialized)
@@ -69,14 +87,7 @@ esp_err_t battery_fg_init(void)
     s_fg_lock = xSemaphoreCreateMutex();
     configASSERT(s_fg_lock != NULL);
 
-    // Configure VBUS sense input (OMGS3 IO33 has external voltage divider + pull-down)
-    gpio_config_t vbus_cfg = {};
-    vbus_cfg.pin_bit_mask = (1ULL << OMGS3_VBUS_SENSE_GPIO);
-    vbus_cfg.mode = GPIO_MODE_INPUT;
-    vbus_cfg.pull_up_en = GPIO_PULLUP_DISABLE;
-    vbus_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-    vbus_cfg.intr_type = GPIO_INTR_DISABLE;
-    gpio_config(&vbus_cfg);
+    vbus_sense_init();
 
     i2c_master_bus_config_t bus_cfg = {};
     bus_cfg.i2c_port = I2C_NUM_0;
@@ -205,8 +216,7 @@ float battery_fg_read_charge_rate(void)
 
 bool battery_fg_is_vbus_present(void)
 {
-    if (!s_initialized)
-        battery_fg_init();
+    vbus_sense_init();
     return gpio_get_level(OMGS3_VBUS_SENSE_GPIO) != 0;
 }
 

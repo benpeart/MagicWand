@@ -15,8 +15,8 @@ The parts of the firmware that don't touch hardware are compiled with your PC's 
 | `imu_cal_guide` | `main/imu_cal_guide.c` | Guided calibration: pose capture, drift, rest, accuracy and timeout handling (31 checks) |
 | `settings_rules` | `main/settings_rules.c` | Every setup-portal field rule: device IDs, passwords, host names, MQTT URIs, IPv4 and static-IP sets, and the web-page password check (110 checks) |
 | `ota_image` | `main/ota_image.c` | Firmware uploads: slot size, file type, project name and version read from the image header, and the `/version` reply (35 checks) |
-| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, rollback and image signing on, the signing key never tracked by git (needs `pwsh`) |
-| `upload_firmware_tool` | `tools/upload_firmware.ps1` | Runs the upload tool against a mock wand: confirmed, rolled back, wrong password, refused image, busy, unreachable (about 30 s; needs `pwsh`) |
+| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `sdkconfig.retail`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, rollback and image signing on, the signing key never tracked by git; the retail build never turns off a safety check (needs `pwsh`) |
+| `upload_firmware_tool` | `tools/upload_firmware.ps1` | Runs the upload tool against a mock wand: confirmed, rolled back, the same two for a rebuild of the version already running, wrong password, refused image, busy, unreachable (about 1 min; needs `pwsh`) |
 
 ### Windows (Visual Studio 2022 Build Tools / MSVC)
 
@@ -53,8 +53,8 @@ Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_
    ```
    > **New source files:** `main/CMakeLists.txt` collects sources with a glob that CMake evaluates only when it configures, so after adding a file under `main/` run `idf.py reconfigure` (otherwise the link fails with undefined references).
 
-   > **Applying `sdkconfig.defaults` changes:** ESP-IDF ignores edits to `sdkconfig.defaults` for options already present in `sdkconfig`. Either delete `sdkconfig` and re-run `idf.py set-target esp32s3` (or `idf.py fullclean` first if CMake reports a target mismatch), or delete just the affected lines from `sdkconfig` and rebuild. The Wi-Fi/lwIP options added for the Wi-Fi supervisor (`ESP_WIFI_SLP_BEACON_LOST_OPT`, `ESP_WIFI_11KV_SUPPORT`, `ESP_WIFI_11R_SUPPORT`, `LWIP_DHCP_RESTORE_LAST_IP`, `LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP`, `LWIP_IPV6=n`) need this on an existing checkout.
-3. Flash and open the serial monitor (`921600` bps over native USB-Serial/JTAG secondary console):
+   > **Applying `sdkconfig.defaults` changes:** ESP-IDF ignores edits to `sdkconfig.defaults` for options already present in `sdkconfig`. Either delete `sdkconfig` and re-run `idf.py set-target esp32s3` (or `idf.py fullclean` first if CMake reports a target mismatch), or delete just the affected lines from `sdkconfig` and rebuild. The Wi-Fi/lwIP options added for the Wi-Fi supervisor (`ESP_WIFI_SLP_BEACON_LOST_OPT`, `ESP_WIFI_11KV_SUPPORT`, `ESP_WIFI_11R_SUPPORT`, `LWIP_DHCP_RESTORE_LAST_IP`, `LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP`, `LWIP_IPV6=n`) and the boot-time options (`SPIRAM_MEMTEST=n`, `BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP`, `BOOTLOADER_LOG_LEVEL_WARN`, USB-only `ESP_CONSOLE_*`) need this on an existing checkout. Bootloader options only take effect after a USB flash; a firmware upload over Wi-Fi replaces just the app.
+3. Flash and open the serial monitor (the console is the native USB-Serial/JTAG port; any baud rate works):
    ```bash
    idf.py -p COMx flash monitor
    ```
@@ -67,14 +67,27 @@ Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_
    > **Manual ROM Download Mode recovery:** Normal flashing is hands-free because `VBUS` (`IO33`) pauses Auto Light-Sleep while plugged into USB-C and `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` is enabled. If a crash or sleep bug ever locks the COM port, hold **BOOT**, tap **RST**, release **BOOT**, run `idf.py -p COMx flash`, and tap **RST** once after flashing to exit the hardware download-mode latch.
 
 ### What to Check in Serial Logs on First Boot
+Logs appear only while the wand is on USB power: on battery the firmware turns logging off, because nobody can read it and the USB console stalls the CPU when nothing drains it (`main/usb_log.cpp`). Plugging a cable in turns logging back on within a minute.
+
 * `battery_fg: MAX17048 initialized (ver=0x0012, SOC=...%, V=...V, VBUS=1)` — confirms onboard I2C fuel gauge and USB `VBUS` sense.
 * `gesture_task: BNO08x quaternion valid` — confirms 3 MHz SPI communication with the BNO085 at 100 Hz.
-* `main: ESP-IDF Power Management enabled (DFS 40-160 MHz, light_sleep=0, vbus=1)` — confirms DFS is active while USB `VBUS` safely gates Auto Light-Sleep off (switches to `light_sleep=1, vbus=0` on battery).
+* `main: ESP-IDF Power Management enabled (DFS 40-160 MHz, light_sleep=0, vbus=1)` — confirms DFS is active while USB `VBUS` safely gates Auto Light-Sleep off (on battery it would read `light_sleep=1, vbus=0`, but logging is off then).
 * `wand_stats: boots=... wakes=... cal=... reset=...` — persistent counters and the IMU calibration status loaded from NVS.
 * `wifi_sup: Online: <ip> via <bssid> ch <n> (<rssi> dBm) in <ms> ms` — connected; the time is from the start of the attempt to an IP address. With no saved network you'll instead see `Opening setup portal (needed)` and slow blue breathing ([Setup §2A](setup_and_configuration.md#a-wi-fi-setup-portal-magicwand-setup-xxxx)).
 * `wifi:pm start, type: 2` (`li: 3`) — confirms `WIFI_PS_MAX_MODEM` with listen interval 3.
 * First boot of a never-calibrated wand: `IMU has never been calibrated; calibration starts when the wand is picked up and held still` ([Setup §3](setup_and_configuration.md#3-bno085-imu-calibration-guided)).
 * LED transitions from **Waking** fade-in to dim steady **Armed (`IDLE`)** after holding the wand still for ~250 ms.
+
+### Retail Build
+
+For finished wands that are handed over, build with `sdkconfig.retail` on top of `sdkconfig.defaults`. It has no logging at all: every log message is compiled out, because nobody reads a handed-over wand's console, so the image is smaller and never spends time formatting text. To diagnose a returned wand, flash the development build over USB. Crash reports still print on a plugged-in console (they don't go through logging), and Home Assistant shows the last reset reason. Everything that keeps a sealed wand safe stays on: stack-overflow checks, watchdogs (a hung task reboots the wand), assertions, rollback and image signing. `test/test_build_config.ps1` fails if `sdkconfig.retail` ever turns one of those off or removes the console.
+
+```powershell
+.\tools\build_retail.ps1        # or VS Code task: Build retail firmware
+.\tools\upload_firmware.ps1 -Wand <IP> -Bin build-retail\magic_wand.bin
+```
+
+The retail build lives in `build-retail/` with its own `sdkconfig`, regenerated on every build, so it always matches the two defaults files and never touches the development `sdkconfig`. Its silent bootloader only arrives with a USB flash (`idf.py -B build-retail -D SDKCONFIG=build-retail/sdkconfig -p COMx flash`); a Wi-Fi upload replaces just the app, which is fine.
 
 ---
 

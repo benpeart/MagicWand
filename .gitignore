@@ -3,6 +3,7 @@ managed_components/
 main/wifi_info.h
 sdkconfig.old
 build-host/
+build-retail/
 
 # Firmware signing key: never commit. Back it up somewhere safe (docs/ota_updates.md).
 secure_boot_signing_key.pem

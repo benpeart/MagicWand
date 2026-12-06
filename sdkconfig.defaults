@@ -1,62 +1,181 @@
 #
-# Settings for Unexpected Maker OMGS3 (ESP32-S3-PICO-1-N8R2) + Adafruit BNO085 9-DOF IMU
+# Build defaults for the Magic Wand: Unexpected Maker OMGS3
+# (ESP32-S3-PICO-1-N8R2) with an Adafruit BNO085 IMU and the custom PCB.
 #
+# The wand is battery powered and spends most of its life in deep sleep. Each
+# pickup wakes it with a full boot, it recognizes a spell, reports to Home
+# Assistant, and goes back to sleep. Most choices below come from that: boot
+# fast, keep the IMU's timing exact, sleep whenever possible.
+#
+# These are defaults only: a value already in sdkconfig wins. After changing
+# one here, delete its lines from sdkconfig (docs/build_and_test.md).
+# Never put Wi-Fi or MQTT passwords in this file.
+#
+
+# =========================================================================
+# Board: chip, flash and PSRAM
+# =========================================================================
+# The OMGS3's ESP32-S3-PICO-1-N8R2 has 8 MB of quad-SPI flash and 2 MB of
+# quad-SPI PSRAM in the package (docs/schematic-omgs3.pdf). These must match
+# the hardware. Octal PSRAM would also take IO33-IO37, which the board uses
+# for USB-power sensing and the RGB LED.
 CONFIG_IDF_TARGET="esp32s3"
-
-#
-# CPU & Performance
-#
-# 1000 Hz tick rate keeps 100 Hz (10 ms) timing jitter-free
-CONFIG_FREERTOS_HZ=1000
-CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
-CONFIG_COMPILER_OPTIMIZATION_PERF=y
-
-#
-# OMGS3 Flash & PSRAM (8 MB QSPI Flash, 2 MB QSPI PSRAM)
-#
 CONFIG_ESPTOOLPY_OCT_FLASH=n
 CONFIG_ESPTOOLPY_FLASHMODE_QIO=y
 CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
 CONFIG_ESPTOOLPY_FLASHSIZE_8MB=y
 
-#
-# Firmware updates over Wi-Fi (docs/ota_updates.md)
-#
-# Two app slots (partitions.csv) instead of one large one.
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_QUAD=y
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_SPIRAM_TYPE_AUTO=y
+# Headroom for large allocations (e.g. a bigger model later). Small ones stay
+# in faster internal RAM.
+CONFIG_SPIRAM_USE_MALLOC=y
+
+# =========================================================================
+# Flash layout and firmware updates over Wi-Fi (docs/ota_updates.md)
+# =========================================================================
+# Two firmware slots (partitions.csv): one runs while the other receives an
+# update. Saved settings (nvs) keep their place across layouts.
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 CONFIG_PARTITION_TABLE_FILENAME="partitions.csv"
-# A new firmware that doesn't confirm itself on first boot is rolled back.
+
+# A new firmware that can't get back online is replaced by the previous one,
+# so a bad upload never needs a cable to fix.
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
-# Only images signed with secure_boot_signing_key.pem (never committed) are
-# accepted by the firmware upload. Without hardware Secure Boot, USB flashing still works,
-# so a lost key only costs one USB reflash with a new key.
+
+# Only firmware signed with this project's key (secure_boot_signing_key.pem,
+# never committed) is accepted over the network. There's no hardware Secure
+# Boot, so USB flashing always works and a lost key costs one USB reflash.
 CONFIG_SECURE_SIGNED_APPS_NO_SECURE_BOOT=y
 CONFIG_SECURE_SIGNED_APPS_RSA_SCHEME=y
 CONFIG_SECURE_SIGNED_ON_UPDATE_NO_SECURE_BOOT=y
 CONFIG_SECURE_BOOT_BUILD_SIGNED_BINARIES=y
 CONFIG_SECURE_BOOT_SIGNING_KEY="secure_boot_signing_key.pem"
 
-CONFIG_SPIRAM=y
-CONFIG_SPIRAM_MODE_QUAD=y
-CONFIG_SPIRAM_SPEED_80M=y
-CONFIG_SPIRAM_TYPE_AUTO=y
-CONFIG_SPIRAM_USE_MALLOC=y
+# =========================================================================
+# Boot time: every pickup from deep sleep is a full boot
+# =========================================================================
+# Every millisecond here delays the first spell and costs battery. The three
+# options below cut ~400 ms from each wake. Bootloader options only take
+# effect after a USB flash; a Wi-Fi update replaces just the app.
 
-#
-# BNO085 SPI + Wake + Interrupt GPIO Configuration for OMGS3
-# Uses OMGS3 native silkscreen SPI pins (IO4=CLK, IO5=MI, IO6=MO) and avoids
-# onboard MAX17048 fuel gauge I2C pins (IO8=SDA, IO9=SCL, IO21=INT), strapping
-# pins (IO0, IO3), and onboard RGB LED pins (IO34=RGB_PWR, IO35=RGB_DATA).
-# All chosen pins are RTC GPIOs for deep-sleep hold and EXT0 wake:
-#   DI (MOSI) = IO6 (MO / RTC_GPIO6)
-#   SDA (MISO)= IO5 (MI / RTC_GPIO5)
-#   SCL (SCLK)= IO4 (CLK / RTC_GPIO4)
-#   CS        = IO10 (RTC_GPIO10)
-#   PS0/WAKE  = IO12 (RTC_GPIO12, active-LOW wake; wire BNO085 PS0 to IO12, keep PS1 at 3V3)
-#   RST       = IO13 (RTC_GPIO13)
-#   HINTN     = IO14 (RTC_GPIO14, active-LOW EXT0 deep-sleep wake)
-#
+# No PSRAM self-test (~230 ms). A missing or bad PSRAM still fails to start.
+CONFIG_SPIRAM_MEMTEST=n
+
+# Don't re-check the firmware's integrity on wake from deep sleep (~170 ms).
+# The image was fully checked at the last power-on or reset, and the restart
+# after a firmware update always checks the new one.
+CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
+
+# Bootloader prints only problems.
+CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
+
+# =========================================================================
+# CPU and scheduling
+# =========================================================================
+# 160 MHz is plenty for 100 Hz IMU processing and a few-ms model, and draws
+# far less than 240 MHz (datasheet: 27.6 vs 32.9 mA idle). The running range
+# (40-160 MHz) is set in main.cpp; this is the speed until then.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_160=y
+
+# 1 ms scheduler tick, so the 100 Hz (10 ms) IMU loop runs without jitter.
+CONFIG_FREERTOS_HZ=1000
+
+# Optimize for speed: shorter awake time means less energy per spell.
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+
+# =========================================================================
+# Power management while awake
+# =========================================================================
+# Between IMU samples and Wi-Fi beacons the chip slows its clock and sleeps
+# lightly (on battery only; main.cpp turns light sleep off on USB power).
+# Unused pins are isolated in sleep to save ~200-300 uA; the pins in use
+# (IMU, I2C, LEDs, haptic) are exempted in main.cpp.
+CONFIG_PM_ENABLE=y
+CONFIG_PM_DFS_INIT_AUTO=y
+CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
+CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3
+
+# Wi-Fi sleeps between beacons, also while disconnected, and wakes quickly.
+CONFIG_ESP_WIFI_SLP_IRAM_OPT=y
+CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
+
+# On USB with a computer attached, stay out of light sleep so flashing and
+# the serial monitor keep working.
+CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
+
+# =========================================================================
+# Wi-Fi and network (docs/wifi_design.md)
+# =========================================================================
+# Name routers show for the wand (the setup portal can change it).
+CONFIG_LWIP_LOCAL_HOSTNAME="magic-wand"
+
+# Sleep through a few missed beacons instead of waking to hunt for them.
+CONFIG_ESP_WIFI_SLP_BEACON_LOST_OPT=y
+
+# Let mesh/multi-AP networks help the wand move to a better access point
+# (802.11k neighbor reports, 802.11v transition requests, 802.11r fast roam).
+CONFIG_ESP_WIFI_11KV_SUPPORT=y
+CONFIG_ESP_WIFI_RRM_SUPPORT=y
+CONFIG_ESP_WIFI_WNM_SUPPORT=y
+CONFIG_ESP_WIFI_11R_SUPPORT=y
+
+# Get an IP address fast on wake: ask for the previous one, and skip the
+# ~1 s duplicate-address check.
+CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
+CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
+
+# IPv4 only: nothing uses IPv6, and its multicast traffic wakes the radio.
+CONFIG_LWIP_IPV6=n
+
+# =========================================================================
+# Web server (setup portal, settings page, firmware upload)
+# =========================================================================
+# Phones' captive-portal checks and browsers send long headers and URLs;
+# the defaults reject them (HTTP 431).
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
+CONFIG_HTTPD_MAX_URI_LEN=512
+
+# =========================================================================
+# Reliability
+# =========================================================================
+# A hung task or interrupt reboots the wand instead of leaving it stuck in the
+# handle, where it would never sleep and would drain the battery. Nothing in
+# the firmware should ever hold a CPU for 8 s. Stack overflows are caught
+# instead of silently corrupting memory.
+CONFIG_ESP_INT_WDT=y
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=8
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+
+# =========================================================================
+# Console and logging
+# =========================================================================
+# Logs go to the native USB port (the COM port when plugged in). UART0 isn't
+# connected in the wand, and sending every line there too stalled the CPU
+# (~1 ms per line). On battery the firmware turns logging off (usb_log.cpp):
+# nobody can read it, and the USB console busy-waits 50 ms when nothing drains
+# it. The retail build (sdkconfig.retail) compiles logging out entirely.
+CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
+CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
+CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+CONFIG_LOG_COLORS=y
+
+# =========================================================================
+# IMU: BNO085 over SPI (docs/hardware_design.md)
+# =========================================================================
+# Wired to the OMGS3's SPI header pins, clear of the fuel gauge (IO8/IO9,
+# IO21), strapping pins (IO0, IO3) and the onboard RGB LED (IO34/IO35).
+# All are RTC pins, so they can hold state in deep sleep and the IMU's
+# interrupt can wake the wand when it is picked up.
+#   MOSI (DI)  IO6     CS           IO10
+#   MISO (SDA) IO5     WAKE (PS0)   IO12  BNO085 PS0 to IO12, PS1 at 3V3
+#   SCLK (SCL) IO4     RST          IO13
+#                      INT (HINTN)  IO14  wakes the wand from deep sleep
 CONFIG_ESP32_BNO08X_GPIO_DI=6
 CONFIG_ESP32_BNO08X_GPIO_SDA=5
 CONFIG_ESP32_BNO08X_GPIO_SCL=4
@@ -64,79 +183,22 @@ CONFIG_ESP32_BNO08X_GPIO_CS=10
 CONFIG_ESP32_BNO08X_GPIO_WAKE=12
 CONFIG_ESP32_BNO08X_GPIO_RST=13
 CONFIG_ESP32_BNO08X_GPIO_HINT=14
+# 3 MHz: the BNO085's maximum SPI clock.
 CONFIG_ESP32_BNO08X_SCL_SPEED_HZ=3000000
 
-# Pin BNO08x driver tasks to Core 1 (isolates IMU SPI from Core 0 Wi-Fi/MQTT/HTTP)
-# and increase data_proc_task stack for safe headroom during report decoding
+# IMU work runs on core 1, away from Wi-Fi, MQTT and the web server on core
+# 0, so network traffic can't delay a sample. Extra stack for report decoding.
 CONFIG_ESP32_BNO08X_DATA_PROC_TASK_SZ=3072
 CONFIG_ESP32_BNO08X_CB_TASK_AFFINITY=1
 CONFIG_ESP32_BNO08X_DATA_PROC_TASK_AFFINITY=1
 CONFIG_ESP32_BNO08X_SH2_HAL_SERVICE_TASK_AFFINITY=1
 
-#
-# Power Management (DFS + Auto Light-Sleep + Wi-Fi Modem Sleep)
-# Note: CONFIG_PM_SLP_DISABLE_GPIO stays enabled (selected by
-# ESP_SLEEP_GPIO_RESET_WORKAROUND) to save ~200-300 uA on unused pins; active
-# BNO085, I2C, and LED pins are exempted via gpio_sleep_sel_dis() in main.cpp.
-#
-CONFIG_PM_ENABLE=y
-CONFIG_PM_DFS_INIT_AUTO=y
-CONFIG_FREERTOS_USE_TICKLESS_IDLE=y
-CONFIG_FREERTOS_IDLE_TIME_BEFORE_SLEEP=3
-CONFIG_ESP_WIFI_SLP_IRAM_OPT=y
-CONFIG_ESP_WIFI_STA_DISCONNECTED_PM_ENABLE=y
-
-# Keep native USB-Serial/JTAG alive for flashing/monitoring while plugged into a PC
-CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y
-
-# Networking (see docs/wifi_design.md)
-CONFIG_LWIP_LOCAL_HOSTNAME="magic-wand"
-# Let the station sleep through a few lost beacons instead of waking to hunt for them
-CONFIG_ESP_WIFI_SLP_BEACON_LOST_OPT=y
-# Roaming help from the AP: 802.11k neighbor reports, 802.11v BSS transition, 802.11r fast BSS transition
-CONFIG_ESP_WIFI_11KV_SUPPORT=y
-CONFIG_ESP_WIFI_RRM_SUPPORT=y
-CONFIG_ESP_WIFI_WNM_SUPPORT=y
-CONFIG_ESP_WIFI_11R_SUPPORT=y
-# Faster DHCP on wake: ask for the last address, skip the ~1 s ARP duplicate check
-CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
-CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
-# IPv4 only: nothing on the wand uses IPv6, and IPv6 RA/ND multicast wakes the radio
-CONFIG_LWIP_IPV6=n
-
-#
-# HTTP Server (Provisioning Portal + prevents HTTP 431 from modern captive portal probes)
-#
-CONFIG_HTTPD_MAX_REQ_HDR_LEN=1024
-CONFIG_HTTPD_MAX_URI_LEN=512
-
-#
-# Watchdogs & Stack Safety
-#
-CONFIG_ESP_INT_WDT=y
-CONFIG_ESP_TASK_WDT_INIT=y
-CONFIG_ESP_TASK_WDT_TIMEOUT_S=8
-CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
-
-#
-# Logging
-#
-CONFIG_ESP_CONSOLE_UART=y
-CONFIG_ESP_CONSOLE_UART_DEFAULT=n
-CONFIG_ESP_CONSOLE_UART_CUSTOM=y
-CONFIG_ESP_CONSOLE_UART_BAUDRATE=921600
-CONFIG_ESP_CONSOLE_SECONDARY_USB_SERIAL_JTAG=y
-CONFIG_LOG_DEFAULT_LEVEL_INFO=y
-CONFIG_LOG_COLORS=y
-
-#
-# Magic Wand Hardware (main/Kconfig.projbuild) - see docs/hardware_design.md
-#   Status LED: custom PCB = TI LP5813 on the OMGS3 I2C bus (IO8/IO9), EN on IO1
-#   (100k pull-down), up to 4 common-anode RGB LEDs on OUT0-OUT3 (TCM).
-#   For the hand-wired prototype (1 RGB LED + 3 MOSFETs on IO1/IO2/IO11) select
-#   CONFIG_WAND_LED_BACKEND_GPIO_PWM instead.
-#   Haptic motor MOSFET gate on IO7.
-#
+# =========================================================================
+# Wand peripherals: status LEDs and haptic motor (main/Kconfig.projbuild)
+# =========================================================================
+# Custom PCB: a TI LP5813 LED driver on the OMGS3's I2C bus (IO8/IO9), enable
+# on IO1, driving up to 4 RGB LEDs. Per-color currents balance the white.
+# (The hand-wired prototype uses CONFIG_WAND_LED_BACKEND_GPIO_PWM instead.)
 CONFIG_WAND_LED_BACKEND_LP5813=y
 CONFIG_WAND_LP5813_EN_GPIO=1
 CONFIG_WAND_LP5813_I2C_ADDR=0x50
@@ -145,5 +207,7 @@ CONFIG_WAND_LP5813_BOOST_MV=4500
 CONFIG_WAND_LP5813_DC_RED=200
 CONFIG_WAND_LP5813_DC_GREEN=160
 CONFIG_WAND_LP5813_DC_BLUE=200
+
+# Haptic motor on IO7: a short buzz confirms a spell or a calibration step.
 CONFIG_WAND_HAPTIC_GPIO=7
 CONFIG_WAND_HAPTIC_PULSE_MS=40

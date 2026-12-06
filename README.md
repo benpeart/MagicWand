@@ -105,6 +105,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── ha_task.cpp/.h              # Home Assistant MQTT discovery, spells, diagnostics, command buttons
 │   ├── ota_update.cpp/.h           # Firmware updates: receive + check an uploaded image, first-boot confirm/rollback
 │   ├── ota_image.c/.h              # Pure-C upload checks and /version reply (host-tested)
+│   ├── usb_log.cpp/.h              # Logging only while on USB power
 │   ├── wifi_capture_task.cpp/.h    # TCP 64x4 CSV streamer for training & live 2D verify
 │   ├── serial_capture_task.cpp/.h  # Optional UART 64x4 CSV streamer
 │   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813 or 3-MOSFET PWM backend)
@@ -126,8 +127,10 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── test_build_config.ps1            # Partition layout, rollback/signing config, key not committed
 │   └── test_upload_firmware.ps1         # upload_firmware.ps1 against a mock wand
 ├── tools/
-│   └── upload_firmware.ps1         # Upload a build to a wand over Wi-Fi and report the outcome
+│   ├── upload_firmware.ps1         # Upload a build to a wand over Wi-Fi and report the outcome
+│   └── build_retail.ps1            # Build the retail firmware (sdkconfig.retail) into build-retail/
 ├── partitions.csv                  # 8 MB flash: NVS + two 3 MB OTA firmware slots
 ├── version.txt                     # Firmware version (shown in Home Assistant and on the settings page)
-└── sdkconfig.defaults              # OMGS3 flash/PSRAM, BNO085 SPI+WAKE GPIOs, 160 MHz DFS & PM, Wi-Fi/lwIP tuning
+├── sdkconfig.defaults              # Build settings, grouped and explained: board, updates, boot time, power, Wi-Fi, IMU, LEDs
+└── sdkconfig.retail                # Retail build: no logging, same safety checks
 ```
