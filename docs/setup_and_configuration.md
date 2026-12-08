@@ -17,6 +17,8 @@ This guide walks through configuring your development machine, setting up the Ma
    * **Windows:** The OMGS3 uses the ESP32-S3's native **USB-Serial/JTAG** interface and enumerates automatically with Windows' built-in USB Serial Device driver (no CP210x driver required).
    * **Linux:** Add your user to the `dialout` group (`sudo usermod -aG dialout $USER`) and log back in.
 
+4. Nothing to install for the BNO085 driver, [esp-bno08x-sh2](https://github.com/benpeart/esp-bno08x-sh2): `main/idf_component.yml` names a tagged release, and the first build downloads it into `managed_components/` (Git must be on your `PATH`). To work on the driver itself, clone it next to this repository and, while you do, replace its `git:` and `version:` lines in `main/idf_component.yml` with `path: ../../esp-bno08x-sh2`.
+
 ### B. Host Compiler (Unit Tests)
 The host unit tests ([Build & Test §1](build_and_test.md#1-run-the-host-unit-tests)) are built with your PC's own C/C++ compiler. ESP-IDF's compilers only produce ESP32 code, and VS Code's C/C++ extension has no compiler of its own.
 * **Windows:** **Build Tools for Visual Studio 2022** with the **Desktop development with C++** workload (or the same workload in Visual Studio 2022). It includes MSVC, CMake and Ninja.

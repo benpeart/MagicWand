@@ -11,7 +11,7 @@
 #include <math.h>
 #include <inttypes.h>
 #include "sdkconfig.h"
-#include "BNO08x.hpp"
+#include "bno08x_sh2.h"
 #include "queues.h"
 #include "data_types.h"
 #include "gesture_normalize.h"
@@ -32,7 +32,9 @@
 // =========================================================================
 static const char *TAG = "gesture_task";
 #define GESTURE_TASK_CORE       1
-#define GESTURE_TASK_PRIORITY   4 // Lower than BNO08x internal tasks (5, 6, 7)
+#define GESTURE_TASK_PRIORITY   4 // Lower than the BNO08x driver's service task
+#define IMU_TASK_PRIORITY       5 // BNO08x driver service task (delivers reports)
+#define IMU_REPORT_TIMEOUT_MS   3000 // No game rotation vector for this long: IMU stalled
 #define GESTURE_TASK_STACK      (10 * 1024)
 
 _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz for accurate timing");
@@ -55,32 +57,14 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 #define AIM_PITCH_MIN_DEG      (-45.0f)
 #define AIM_PITCH_MAX_DEG      (+65.0f)
 
-// Deep Sleep Wake & Hold Pins (read from esp32_BNO08x Kconfig / sdkconfig.defaults)
-#ifndef WAND_BNO_HINTN_GPIO
-#ifdef CONFIG_ESP32_BNO08X_GPIO_HINT
-#define WAND_BNO_HINTN_GPIO     static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_HINT)
-#else
-#define WAND_BNO_HINTN_GPIO     GPIO_NUM_NC
-#endif
-#endif
-
-#ifdef CONFIG_ESP32_BNO08X_GPIO_CS
-#define WAND_BNO_CS_GPIO        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_CS)
-#else
-#define WAND_BNO_CS_GPIO        GPIO_NUM_NC
-#endif
-
-#ifdef CONFIG_ESP32_BNO08X_GPIO_RST
-#define WAND_BNO_RST_GPIO       static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_RST)
-#else
-#define WAND_BNO_RST_GPIO       GPIO_NUM_NC
-#endif
-
-#ifdef CONFIG_ESP32_BNO08X_GPIO_WAKE
-#define WAND_BNO_WAKE_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_WAKE)
-#else
-#define WAND_BNO_WAKE_GPIO      GPIO_NUM_NC
-#endif
+// BNO085 pins (main/Kconfig.projbuild, "IMU (BNO085) pins")
+#define WAND_BNO_SCLK_GPIO      static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_SCLK)
+#define WAND_BNO_MOSI_GPIO      static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_MOSI)
+#define WAND_BNO_MISO_GPIO      static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_MISO)
+#define WAND_BNO_CS_GPIO        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_CS)
+#define WAND_BNO_HINTN_GPIO     static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_HINTN)
+#define WAND_BNO_RST_GPIO       static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_RST)
+#define WAND_BNO_WAKE_GPIO      static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_WAKE)
 
 #define DEEP_SLEEP_ON_TABLE_MS  45000 // Enter deep sleep after 45 s continuously ON_TABLE
 
@@ -91,9 +75,127 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 #define LOW_BATTERY_NOTICE_MS   1000 // Low-battery LED blink before shutting down
 
 // =========================================================================
-// BNO08x Instance & Static Buffers
+// Latest BNO08x Reports
 // =========================================================================
-static BNO08x imu;
+// SH-2 accuracy (status bits 0-1): 0 unreliable, 1 low, 2 medium, 3 high
+#define IMU_ACCURACY_MED        2
+#define IMU_ACCURACY_HIGH       3
+#define IMU_ACCURACY_UNDEFINED  0xFF
+
+// SH-2 stability classifier values, plus UNDEFINED before the first report
+enum class ImuStability : uint8_t
+{
+    UNKNOWN = 0,
+    ON_TABLE = 1,
+    STATIONARY = 2,
+    STABLE = 3,
+    MOTION = 4,
+    UNDEFINED = 0xFF,
+};
+
+struct ImuQuat
+{
+    float real, i, j, k;
+    uint8_t accuracy;
+};
+
+struct ImuVec3
+{
+    float x, y, z;
+    uint8_t accuracy;
+};
+
+// Written by the driver's service task (on_imu_report), read by gesture_task.
+struct ImuLatest
+{
+    ImuQuat rv_game;   // Game Rotation Vector (no magnetometer)
+    ImuVec3 lin_accel; // Linear acceleration, m/s^2
+    ImuVec3 gyro;      // Calibrated gyroscope, rad/s
+    ImuStability stability;
+    uint32_t rv_seq;   // Counts game rotation vectors received
+};
+
+static ImuLatest s_imu = {
+    {1.0f, 0.0f, 0.0f, 0.0f, IMU_ACCURACY_UNDEFINED},
+    {0.0f, 0.0f, 0.0f, IMU_ACCURACY_UNDEFINED},
+    {0.0f, 0.0f, 0.0f, IMU_ACCURACY_UNDEFINED},
+    ImuStability::UNDEFINED,
+    0,
+};
+static portMUX_TYPE s_imu_mux = portMUX_INITIALIZER_UNLOCKED;
+static TaskHandle_t s_gesture_task_handle = NULL;
+
+static const char *imu_accuracy_str(uint8_t a)
+{
+    switch (a)
+    {
+    case 0: return "UNRELIABLE";
+    case 1: return "LOW";
+    case 2: return "MED";
+    case 3: return "HIGH";
+    default: return "UNDEFINED";
+    }
+}
+
+static const char *imu_stability_str(ImuStability s)
+{
+    switch (s)
+    {
+    case ImuStability::UNKNOWN: return "UNKNOWN";
+    case ImuStability::ON_TABLE: return "ON_TABLE";
+    case ImuStability::STATIONARY: return "STATIONARY";
+    case ImuStability::STABLE: return "STABLE";
+    case ImuStability::MOTION: return "MOTION";
+    default: return "UNDEFINED";
+    }
+}
+
+// Runs on the driver's service task with the driver's lock held: copy and return.
+static void on_imu_report(const sh2_SensorValue_t *v, void *arg)
+{
+    const uint8_t accuracy = v->status & 0x03;
+    bool new_rv = false;
+
+    taskENTER_CRITICAL(&s_imu_mux);
+    switch (v->sensorId)
+    {
+    case SH2_GAME_ROTATION_VECTOR:
+        s_imu.rv_game = {v->un.gameRotationVector.real, v->un.gameRotationVector.i,
+                         v->un.gameRotationVector.j, v->un.gameRotationVector.k, accuracy};
+        s_imu.rv_seq++;
+        new_rv = true;
+        break;
+    case SH2_LINEAR_ACCELERATION:
+        s_imu.lin_accel = {v->un.linearAcceleration.x, v->un.linearAcceleration.y,
+                           v->un.linearAcceleration.z, accuracy};
+        break;
+    case SH2_GYROSCOPE_CALIBRATED:
+        s_imu.gyro = {v->un.gyroscope.x, v->un.gyroscope.y, v->un.gyroscope.z, accuracy};
+        break;
+    case SH2_STABILITY_CLASSIFIER:
+        s_imu.stability = static_cast<ImuStability>(v->un.stabilityClassifier.classification);
+        break;
+    default:
+        break;
+    }
+    taskEXIT_CRITICAL(&s_imu_mux);
+
+    TaskHandle_t task = s_gesture_task_handle;
+    if (new_rv && task != NULL)
+        xTaskNotifyGive(task);
+}
+
+// Copies the latest reports. Returns true if a game rotation vector arrived
+// since *last_seq (which is then updated).
+static bool imu_snapshot(ImuLatest *out, uint32_t *last_seq)
+{
+    taskENTER_CRITICAL(&s_imu_mux);
+    *out = s_imu;
+    taskEXIT_CRITICAL(&s_imu_mux);
+    const bool fresh = out->rv_seq != *last_seq;
+    *last_seq = out->rv_seq;
+    return fresh;
+}
 
 // Ring capacity holds max capture (300 + 21 + 16 = 337 @ 100 Hz) + headroom
 #define RING_CAPACITY           448
@@ -107,7 +209,7 @@ static volatile bool s_allow_deep_sleep = false;
 static volatile bool s_calibration_requested = false;
 
 // Diagnostics read by ha_task from another core: single aligned words, no lock needed.
-static volatile uint8_t s_last_accuracy = (uint8_t)BNO08xAccuracy::UNDEFINED;
+static volatile uint8_t s_last_accuracy = IMU_ACCURACY_UNDEFINED;
 static volatile uint32_t s_imu_timeouts = 0;
 
 enum ImuState : uint8_t
@@ -115,7 +217,7 @@ enum ImuState : uint8_t
     IMU_STARTING,  // Before init finishes or the first valid quaternion
     IMU_OK,        // Valid reports are arriving
     IMU_STALLED,   // The last wait for a report timed out; clears on the next valid one
-    IMU_NOT_FOUND, // initialize() failed; gesture_task never started
+    IMU_NOT_FOUND, // bno08x_init() failed; gesture_task never started
 };
 static volatile uint8_t s_imu_state = IMU_STARTING;
 
@@ -151,36 +253,49 @@ static int ring_copy_contiguous(int start_idx, int count, RawImuSample *dst)
 // =========================================================================
 // BNO08x Report Setup & CEVA/Hillcrest Calibration Routine
 // =========================================================================
+// The driver re-sends these (and the calibration settings) itself if the BNO085 resets.
 static void set_reports(void)
 {
     // 100 Hz * 3 motion reports (~300 rps) + event-driven on-change stability classifier (5 Hz max)
-    if (!imu.rpt.rv_game.enable(SAMPLE_PERIOD_US))
+    if (bno08x_enable_sensor(SH2_GAME_ROTATION_VECTOR, SAMPLE_PERIOD_US) != ESP_OK)
         ESP_LOGE(TAG, "Game Rotation Vector: FAILED");
 
-    if (!imu.rpt.linear_accelerometer.enable(SAMPLE_PERIOD_US))
+    if (bno08x_enable_sensor(SH2_LINEAR_ACCELERATION, SAMPLE_PERIOD_US) != ESP_OK)
         ESP_LOGE(TAG, "Linear Accelerometer: FAILED");
 
-    if (!imu.rpt.cal_gyro.enable(SAMPLE_PERIOD_US))
+    if (bno08x_enable_sensor(SH2_GYROSCOPE_CALIBRATED, SAMPLE_PERIOD_US) != ESP_OK)
         ESP_LOGE(TAG, "Calibrated Gyroscope: FAILED");
 
-    sh2_SensorConfig_t stab_cfg = BNO08xPrivateTypes::default_sensor_cfg;
+    sh2_SensorConfig_t stab_cfg = {};
     stab_cfg.changeSensitivityEnabled = true;
     stab_cfg.changeSensitivity = 0U;
-    if (!imu.rpt.stability_classifier.enable(200000UL, stab_cfg))
+    stab_cfg.reportInterval_us = 200000UL;
+    if (bno08x_set_sensor_config(SH2_STABILITY_CLASSIFIER, &stab_cfg) != ESP_OK)
         ESP_LOGE(TAG, "Stability Classifier: FAILED");
 }
 
-static bool accuracy_ok(BNO08xAccuracy a)
+// Per CEVA/Hillcrest guidance: no runtime dynamic calibration or autosave.
+// Saved DCD loads automatically from BNO085 flash, and stationary gyro bias
+// still updates automatically when the wand rests.
+static void disable_dynamic_calibration(void)
 {
-    return a == BNO08xAccuracy::MED || a == BNO08xAccuracy::HIGH;
+    if (bno08x_set_dcd_autosave(false) != ESP_OK)
+        ESP_LOGW(TAG, "Failed to disable BNO085 calibration autosave");
+    if (bno08x_set_cal_config(0) != ESP_OK)
+        ESP_LOGW(TAG, "Failed to disable BNO085 dynamic calibration");
 }
 
-static uint8_t accuracy_min(BNO08xAccuracy a, BNO08xAccuracy b, BNO08xAccuracy c)
+static bool accuracy_ok(uint8_t a)
 {
-    uint8_t m = (uint8_t)a;
-    if ((uint8_t)b < m) m = (uint8_t)b;
-    if ((uint8_t)c < m) m = (uint8_t)c;
-    return m > (uint8_t)BNO08xAccuracy::HIGH ? 0 : m;
+    return a == IMU_ACCURACY_MED || a == IMU_ACCURACY_HIGH;
+}
+
+static uint8_t accuracy_min(uint8_t a, uint8_t b, uint8_t c)
+{
+    uint8_t m = a;
+    if (b < m) m = b;
+    if (c < m) m = c;
+    return m > IMU_ACCURACY_HIGH ? 0 : m;
 }
 
 // Guided accelerometer + gyroscope calibration of the assembled wand
@@ -202,7 +317,7 @@ static void run_guided_calibration(void)
     wand_cal_result_t result = WAND_CAL_FAILED_TIMEOUT;
     uint8_t final_accuracy = 0;
 
-    if (!imu.dynamic_calibration_enable(BNO08xCalSel::accelerometer | BNO08xCalSel::gyro))
+    if (bno08x_set_cal_config(SH2_CAL_ACCEL | SH2_CAL_GYRO) != ESP_OK)
     {
         ESP_LOGE(TAG, "Failed to enable accel+gyro dynamic calibration");
         result = WAND_CAL_FAILED_SAVE;
@@ -212,24 +327,25 @@ static void run_guided_calibration(void)
         cal_guide_t guide;
         cal_guide_start(&guide, (uint32_t)(esp_timer_get_time() / 1000));
         cal_event_t ev = CAL_EVT_NONE;
+        uint32_t last_seq = 0;
+        ImuLatest latest;
 
         while (ev != CAL_EVT_DONE && ev != CAL_EVT_FAILED)
         {
             vTaskDelay(pdMS_TO_TICKS(50));
-            if (!imu.rpt.rv_game.has_new_data())
+            if (!imu_snapshot(&latest, &last_seq))
                 continue;
 
-            bno08x_quat_t rv = imu.rpt.rv_game.get_quat();
-            bno08x_accel_t acc = imu.rpt.linear_accelerometer.get();
-            bno08x_gyro_t gyr = imu.rpt.cal_gyro.get();
-            bno08x_stability_classifier_t stab = imu.rpt.stability_classifier.get();
+            const ImuQuat &rv = latest.rv_game;
+            const ImuVec3 &acc = latest.lin_accel;
+            const ImuVec3 &gyr = latest.gyro;
 
             float up[3];
             cal_up_from_quat(rv.real, rv.i, rv.j, rv.k, up);
             float gyro_mag = sqrtf(gyr.x * gyr.x + gyr.y * gyr.y + gyr.z * gyr.z);
             float acc_mag = sqrtf(acc.x * acc.x + acc.y * acc.y + acc.z * acc.z);
-            bool at_rest = stab.stability == BNO08xStability::ON_TABLE ||
-                           stab.stability == BNO08xStability::STATIONARY;
+            bool at_rest = latest.stability == ImuStability::ON_TABLE ||
+                           latest.stability == ImuStability::STATIONARY;
             bool acc_ok = accuracy_ok(rv.accuracy) && accuracy_ok(gyr.accuracy) && accuracy_ok(acc.accuracy);
             final_accuracy = accuracy_min(rv.accuracy, gyr.accuracy, acc.accuracy);
 
@@ -255,7 +371,7 @@ static void run_guided_calibration(void)
 
         if (ev == CAL_EVT_DONE)
         {
-            if (imu.dynamic_calibration_save())
+            if (bno08x_save_dcd() == ESP_OK)
             {
                 result = WAND_CAL_OK;
                 ESP_LOGI(TAG, "IMU calibration saved to BNO085 flash (accuracy %u/3)", (unsigned)final_accuracy);
@@ -263,7 +379,7 @@ static void run_guided_calibration(void)
             else
             {
                 result = WAND_CAL_FAILED_SAVE;
-                ESP_LOGE(TAG, "BNO085 dynamic_calibration_save() failed");
+                ESP_LOGE(TAG, "Saving the BNO085 calibration failed");
             }
         }
         else
@@ -274,8 +390,7 @@ static void run_guided_calibration(void)
         }
     }
 
-    imu.dynamic_calibration_autosave_disable();
-    imu.dynamic_calibration_disable(BNO08xCalSel::all);
+    disable_dynamic_calibration();
 
     led_status_set_overlay(WAND_LED_OFF);
     led_status_flash(result == WAND_CAL_OK ? WAND_LED_SPELL_OK : WAND_LED_SPELL_REJECT, 800);
@@ -287,31 +402,11 @@ static void run_guided_calibration(void)
 }
 
 // =========================================================================
-// Deep Sleep GPIO Hold / Release Helpers (OMGS3 RTC GPIOs)
+// Deep Sleep GPIO Hold Helpers (OMGS3 RTC GPIOs)
 // =========================================================================
-// BNO085 SPI data/clock pins (also latched in deep sleep so no BNO input floats)
-#define WAND_BNO_SCLK_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SCL)
-#define WAND_BNO_MOSI_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_DI)
-#define WAND_BNO_MISO_GPIO      static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SDA)
-
-// Undoes latch_bno_pins_for_deep_sleep() after waking. Latched pins ignore every
-// write, so this must run before the SPI bus and BNO driver are re-initialized,
-// or the IMU would be unreachable.
-static void release_bno_deep_sleep_holds(void)
-{
-    gpio_hold_dis(WAND_BNO_SCLK_GPIO);
-    gpio_hold_dis(WAND_BNO_MOSI_GPIO);
-    gpio_hold_dis(WAND_BNO_MISO_GPIO);
-    if (WAND_BNO_CS_GPIO != GPIO_NUM_NC)
-        gpio_hold_dis(WAND_BNO_CS_GPIO);
-    if (WAND_BNO_RST_GPIO != GPIO_NUM_NC)
-        gpio_hold_dis(WAND_BNO_RST_GPIO);
-    if (WAND_BNO_WAKE_GPIO != GPIO_NUM_NC)
-        gpio_hold_dis(WAND_BNO_WAKE_GPIO);
-    if (WAND_BNO_HINTN_GPIO != GPIO_NUM_NC && rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
-        rtc_gpio_deinit(WAND_BNO_HINTN_GPIO);
-}
-
+// With the driver running, bno08x_hold_pins_for_deep_sleep() parks and holds
+// the BNO085's pins, and bno08x_init() releases them on the next boot. This
+// does the same for a shutdown when the driver never started.
 static void latch_bno_pins_for_deep_sleep(void)
 {
     // Hold CS HIGH, RST HIGH, and PS0/WAKE HIGH through deep sleep so the BNO085
@@ -398,19 +493,27 @@ static void enter_deep_sleep(void)
     haptic_power_off();
     battery_fg_prepare_deep_sleep();
 
-    // 3. Put BNO085 into SH-2 Sleep with accel-only STABILITY_DETECTOR (~0.13 mA total!),
-    //    drain pending SHTP packets until HINTN settles HIGH, and suspend the HINTN ISR.
-    if (!imu.enter_wake_on_motion_sleep(BNO08xWakeSource::STABILITY_DETECTOR, 500UL, 100000UL))
+    // 3. Put BNO085 into SH-2 Sleep with accel-only STABILITY_DETECTOR (~0.13 mA total!)
+    //    and every other sensor off. The driver waits for the detector's first report
+    //    (a wand still moving is refused) and drains queued reports so HINTN is HIGH.
+    bno08x_wake_config_t wake = {};
+    wake.sensor = SH2_STABILITY_DETECTOR;
+    wake.interval_us = 100000UL;
+    wake.stable_wait_ms = 2000UL;
+    wake.disable_other_sensors = true;
+    esp_err_t err = bno08x_sleep_until_motion(&wake);
+    if (err != ESP_OK)
     {
-        ESP_LOGW(TAG, "BNO085 wake-on-motion sleep aborted (motion during settle); restarting cleanly to resume networking");
+        ESP_LOGW(TAG, "BNO085 wake-on-motion sleep aborted (%s: moved during settle?); restarting cleanly to resume networking",
+                 esp_err_to_name(err));
         esp_restart();
         return;
     }
 
-    // 4. Latch BNO085 RTC control pins (CS, RST, PS0/WAKE) HIGH and enable global
-    //    digital GPIO deep-sleep hold so non-RTC pins (OMGS3 IO34/IO35, tip LEDs)
-    //    remain latched across deep sleep.
-    latch_bno_pins_for_deep_sleep();
+    // 4. Park and hold the BNO085's pins (CS, RST, PS0/WAKE high; SCLK/MOSI high;
+    //    MISO pulled up), and enable the global digital GPIO deep-sleep hold so
+    //    non-RTC pins (OMGS3 IO34/IO35, tip LEDs) remain latched across deep sleep.
+    bno08x_hold_pins_for_deep_sleep();
     gpio_deep_sleep_hold_en();
 
     // 5. Arm EXT0 active-LOW wakeup on HINTN (GPIO 14 = RTC_GPIO14) FIRST so the
@@ -454,13 +557,19 @@ static void enter_low_battery_shutdown(bool imu_running)
     // SH-2 sleep with every sensor off: the IMU's lowest-power state.
     if (imu_running)
     {
-        imu.disable_all_reports();
-        if (!imu.sleep())
+        bno08x_disable_all_sensors();
+        bno08x_lock();
+        const int rc = sh2_devSleep();
+        bno08x_unlock();
+        if (rc != SH2_OK)
             ESP_LOGW(TAG, "BNO08x sleep command failed; shutting down anyway");
         vTaskDelay(pdMS_TO_TICKS(50)); // Let the hub finish answering before its pins are latched
+        bno08x_hold_pins_for_deep_sleep();
     }
-
-    latch_bno_pins_for_deep_sleep();
+    else
+    {
+        latch_bno_pins_for_deep_sleep();
+    }
     gpio_deep_sleep_hold_en();
     battery_guard_arm(BATTERY_GUARD_SLEEP_SHUTDOWN);
     esp_deep_sleep_start();
@@ -549,7 +658,9 @@ static void gesture_task(void *arg)
 
     int samples_since_trigger = 0;
     bool imu_ready = false;
-    BNO08xStability last_stability = BNO08xStability::UNDEFINED;
+    ImuStability last_stability = ImuStability::UNDEFINED;
+    uint32_t last_rv_seq = 0;
+    ImuLatest latest;
 
     int64_t next_battery_check_ts = esp_timer_get_time() + BATTERY_CHECK_PERIOD_US;
     int low_battery_readings = 0;
@@ -572,10 +683,11 @@ static void gesture_task(void *arg)
             }
         }
 
-        // Event-driven wakeup from BNO08x driver (avoids polling drift and enables tickless light sleep)
-        if (!imu.data_available())
+        // Event-driven: on_imu_report() notifies on every game rotation vector
+        // (avoids polling drift and lets the CPU light-sleep between samples)
+        if (ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(IMU_REPORT_TIMEOUT_MS)) == 0)
         {
-            ESP_LOGW(TAG, "IMU data_available() timeout; waiting for reports...");
+            ESP_LOGW(TAG, "No IMU report for %d ms; waiting for reports...", IMU_REPORT_TIMEOUT_MS);
             s_imu_timeouts = s_imu_timeouts + 1;
             s_imu_state = IMU_STALLED;
             continue;
@@ -586,7 +698,7 @@ static void gesture_task(void *arg)
         // Calibration starts only once the wand is armed in the hand (IDLE, not on
         // the table), so a request made while it lies on the table waits for the user.
         if (s_calibration_requested && state == GestureState::IDLE &&
-            last_stability != BNO08xStability::ON_TABLE)
+            last_stability != ImuStability::ON_TABLE)
         {
             s_calibration_requested = false;
             run_guided_calibration();
@@ -596,12 +708,12 @@ static void gesture_task(void *arg)
         }
 
         // Gate specifically on fresh Game Rotation Vector to prevent stale-quaternion skew
-        if (!imu.rpt.rv_game.has_new_data())
+        if (!imu_snapshot(&latest, &last_rv_seq))
             continue;
 
-        bno08x_quat_t game_rv = imu.rpt.rv_game.get_quat();
-        bno08x_accel_t lin_accel = imu.rpt.linear_accelerometer.get();
-        bno08x_gyro_t gyro = imu.rpt.cal_gyro.get();
+        const ImuQuat &game_rv = latest.rv_game;
+        const ImuVec3 &lin_accel = latest.lin_accel;
+        const ImuVec3 &gyro = latest.gyro;
 
         // Guard against invalid startup quaternion
         float quat_norm2 = game_rv.real * game_rv.real + game_rv.i * game_rv.i +
@@ -609,14 +721,14 @@ static void gesture_task(void *arg)
         if (!isfinite(quat_norm2) || quat_norm2 < 0.25f)
             continue;
 
-        s_last_accuracy = (uint8_t)game_rv.accuracy;
+        s_last_accuracy = game_rv.accuracy;
         s_imu_state = IMU_OK;
 
         if (!imu_ready)
         {
             imu_ready = true;
             ESP_LOGI(TAG, "BNO08x quaternion valid (accuracy=%s), waiting for pickup settle",
-                     BNO08xAccuracy_to_str(game_rv.accuracy));
+                     imu_accuracy_str(game_rv.accuracy));
         }
 
         RawImuSample s = {};
@@ -635,15 +747,15 @@ static void gesture_task(void *arg)
         ring_push_sample(&s);
 
         // Track BNO085 stability classifier for pickup gating and ON_TABLE deep sleep
-        bno08x_stability_classifier_t stab = imu.rpt.stability_classifier.get();
-        if (stab.stability != last_stability)
+        const ImuStability stability = latest.stability;
+        if (stability != last_stability)
         {
             ESP_LOGI(TAG, "Stability: %s -> %s",
-                     BNO08xStability_to_str(last_stability),
-                     BNO08xStability_to_str(stab.stability));
+                     imu_stability_str(last_stability),
+                     imu_stability_str(stability));
 
-            if (last_stability == BNO08xStability::ON_TABLE &&
-                stab.stability != BNO08xStability::ON_TABLE)
+            if (last_stability == ImuStability::ON_TABLE &&
+                stability != ImuStability::ON_TABLE)
             {
                 ESP_LOGI(TAG, "Wand picked up -> SETTLING");
                 wifi_mgr_notify_pickup(); // May re-open the setup portal or cut a Wi-Fi backoff short
@@ -654,10 +766,10 @@ static void gesture_task(void *arg)
                 on_table_since_ts = 0;
                 led_status_set(WAND_LED_WAKING);
             }
-            last_stability = stab.stability;
+            last_stability = stability;
         }
 
-        if (stab.stability == BNO08xStability::ON_TABLE)
+        if (stability == ImuStability::ON_TABLE)
         {
             if (on_table_since_ts == 0)
                 on_table_since_ts = now;
@@ -687,7 +799,7 @@ static void gesture_task(void *arg)
         {
         case GestureState::SETTLING:
         {
-            if (motion_below_stop && stab.stability != BNO08xStability::ON_TABLE)
+            if (motion_below_stop && stability != ImuStability::ON_TABLE)
             {
                 if (settle_still_start_ts == 0)
                     settle_still_start_ts = now;
@@ -702,7 +814,7 @@ static void gesture_task(void *arg)
             else
             {
                 settle_still_start_ts = 0;
-                if (stab.stability == BNO08xStability::ON_TABLE)
+                if (stability == ImuStability::ON_TABLE)
                     led_status_set(WAND_LED_OFF);
             }
             break;
@@ -710,7 +822,7 @@ static void gesture_task(void *arg)
 
         case GestureState::IDLE:
         {
-            if (stab.stability == BNO08xStability::ON_TABLE)
+            if (stability == ImuStability::ON_TABLE)
             {
                 led_status_set(WAND_LED_OFF);
                 break;
@@ -847,7 +959,7 @@ void gesture_task_get_diag(gesture_diag_t *out)
     if (!out)
         return;
     uint8_t acc = s_last_accuracy;
-    out->imu_accuracy = (acc <= (uint8_t)BNO08xAccuracy::HIGH) ? (int8_t)acc : (int8_t)-1;
+    out->imu_accuracy = (acc <= IMU_ACCURACY_HIGH) ? (int8_t)acc : (int8_t)-1;
     out->imu_timeouts = s_imu_timeouts;
     switch (s_imu_state)
     {
@@ -868,8 +980,10 @@ void gesture_task_get_diag(gesture_diag_t *out)
 
 void gesture_task_start(void)
 {
-    // Release any deep-sleep GPIO holds on CS, RST, WAKE, and HINTN before initializing SPI/GPIO
-    release_bno_deep_sleep_holds();
+    // EXT0 wake left HINTN on the RTC IO mux; return it to the GPIO matrix
+    // (bno08x_init() releases the other pins' deep-sleep holds itself)
+    if (rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
+        rtc_gpio_deinit(WAND_BNO_HINTN_GPIO);
 
     esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
     if (wake_cause == ESP_SLEEP_WAKEUP_EXT0)
@@ -878,11 +992,23 @@ void gesture_task_start(void)
     }
 
     ESP_LOGI(TAG, "Initializing BNO08x IMU (DI=%d, SDA=%d, SCL=%d, CS=%d, WAKE=%d, RST=%d, HINT=%d)...",
-             CONFIG_ESP32_BNO08X_GPIO_DI, CONFIG_ESP32_BNO08X_GPIO_SDA, CONFIG_ESP32_BNO08X_GPIO_SCL,
-             CONFIG_ESP32_BNO08X_GPIO_CS, CONFIG_ESP32_BNO08X_GPIO_WAKE, CONFIG_ESP32_BNO08X_GPIO_RST,
-             CONFIG_ESP32_BNO08X_GPIO_HINT);
+             CONFIG_WAND_BNO_PIN_MOSI, CONFIG_WAND_BNO_PIN_MISO, CONFIG_WAND_BNO_PIN_SCLK,
+             CONFIG_WAND_BNO_PIN_CS, CONFIG_WAND_BNO_PIN_WAKE, CONFIG_WAND_BNO_PIN_RST,
+             CONFIG_WAND_BNO_PIN_HINTN);
 
-    const bool imu_ok = imu.initialize();
+    bno08x_config_t imu_cfg = BNO08X_CONFIG_DEFAULT();
+    imu_cfg.spi_host = SPI2_HOST;
+    imu_cfg.pin_sclk = WAND_BNO_SCLK_GPIO;
+    imu_cfg.pin_mosi = WAND_BNO_MOSI_GPIO;
+    imu_cfg.pin_miso = WAND_BNO_MISO_GPIO;
+    imu_cfg.pin_cs = WAND_BNO_CS_GPIO;
+    imu_cfg.pin_hintn = WAND_BNO_HINTN_GPIO;
+    imu_cfg.pin_rst = WAND_BNO_RST_GPIO;
+    imu_cfg.pin_wake = WAND_BNO_WAKE_GPIO;
+    imu_cfg.task_priority = IMU_TASK_PRIORITY;
+    imu_cfg.task_core = GESTURE_TASK_CORE; // Core 1, away from Wi-Fi on core 0
+    const esp_err_t imu_err = bno08x_init(&imu_cfg, on_imu_report, NULL, NULL);
+    const bool imu_ok = (imu_err == ESP_OK);
 
     // A wand that boots (or wakes) on a nearly empty battery shuts down before
     // Wi-Fi starts. Checked even without an IMU, so the cell is still protected.
@@ -891,18 +1017,12 @@ void gesture_task_start(void)
 
     if (!imu_ok)
     {
-        ESP_LOGE(TAG, "BNO08x initialization failed!");
+        ESP_LOGE(TAG, "BNO08x initialization failed: %s", esp_err_to_name(imu_err));
         s_imu_state = IMU_NOT_FOUND;
         return;
     }
 
-    // Per CEVA/Hillcrest guidance: disable runtime dynamic calibration & autosave.
-    // Saved DCD loads automatically from BNO085 flash, and stationary gyro bias
-    // still updates automatically when the wand rests.
-    imu.dynamic_calibration_autosave_disable();
-    imu.dynamic_calibration_disable(BNO08xCalSel::all);
-
-    imu.disable_all_reports();
+    disable_dynamic_calibration();
     set_reports();
 
     // Until a guided calibration has succeeded, run it on the first pickup after a
@@ -921,7 +1041,7 @@ void gesture_task_start(void)
         GESTURE_TASK_STACK,
         NULL,
         GESTURE_TASK_PRIORITY,
-        NULL,
+        &s_gesture_task_handle,
         GESTURE_TASK_CORE);
 
     ESP_LOGI(TAG, "gesture_task started on Core %d", GESTURE_TASK_CORE);

@@ -31,7 +31,7 @@ idf_component_register(
 
         # Third-party libs
         esp-tflite-micro
-        esp32_BNO08x
+        esp-bno08x-sh2
 )
 
 # Status LED backend (LP5813 custom PCB / OMGS3 onboard LED / GPIO PWM / none), its options,

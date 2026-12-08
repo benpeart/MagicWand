@@ -12,7 +12,7 @@
 
 static const char *TAG = "battery_guard";
 
-#define BNO_HINTN_GPIO ((gpio_num_t)CONFIG_ESP32_BNO08X_GPIO_HINT)
+#define BNO_HINTN_GPIO ((gpio_num_t)CONFIG_WAND_BNO_PIN_HINTN)
 #define CHECK_INTERVAL_US ((uint64_t)CONFIG_WAND_BATTERY_CHECK_INTERVAL_MIN * 60ULL * 1000000ULL)
 
 // Which deep sleep the wand is in, so a timer wake knows how to go back to it.

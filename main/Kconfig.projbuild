@@ -1,5 +1,50 @@
 menu "Magic Wand Hardware"
 
+    menu "IMU (BNO085) pins"
+        comment "SPI to the BNO085 (driver: esp-bno08x-sh2)"
+
+        config WAND_BNO_PIN_SCLK
+            int "SCLK (BNO085 SCL)"
+            range 0 48
+            default 4
+
+        config WAND_BNO_PIN_MOSI
+            int "MOSI (BNO085 DI)"
+            range 0 48
+            default 6
+
+        config WAND_BNO_PIN_MISO
+            int "MISO (BNO085 SDA)"
+            range 0 48
+            default 5
+
+        config WAND_BNO_PIN_CS
+            int "Chip select (BNO085 CS)"
+            range 0 48
+            default 10
+
+        config WAND_BNO_PIN_HINTN
+            int "Interrupt (BNO085 INT / H_INTN)"
+            range 0 21
+            default 14
+            help
+                Also wakes the wand from deep sleep (EXT0), so it must be an RTC GPIO
+                (IO0-IO21 on the ESP32-S3).
+
+        config WAND_BNO_PIN_RST
+            int "Reset (BNO085 RST)"
+            range 0 48
+            default 13
+
+        config WAND_BNO_PIN_WAKE
+            int "Wake (BNO085 P0 / PS0)"
+            range 0 48
+            default 12
+            help
+                PS0/WAKE. Held high through reset (it selects SPI, with PS1 tied to
+                3V3) and pulled low to wake the BNO085 before each command.
+    endmenu
+
     choice WAND_LED_BACKEND
         prompt "Status LED driver"
         default WAND_LED_BACKEND_LP5813

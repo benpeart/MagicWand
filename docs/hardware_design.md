@@ -547,6 +547,6 @@ Only 8 µA → 7 µA (ESP32-S3 Table 5-10), and you lose the RTC pull-up on `IO1
 
 ## 9. BNO085 Calibration Architecture (CEVA / Hillcrest Doc 1000-4044)
 
-Dynamic calibration is intentionally **disabled during normal runtime** (`imu.dynamic_calibration_disable(BNO08xCalSel::all)` and `imu.dynamic_calibration_autosave_disable()`) so mid-spell step corrections never distort gestures. Stationary gyroscope zero-rate bias still updates automatically whenever the wand rests, and Game Rotation Vector ignores the magnetometer so household magnetic interference has no effect.
+Dynamic calibration is intentionally **disabled during normal runtime** (`bno08x_set_cal_config(0)` and `bno08x_set_dcd_autosave(false)`; the driver sends both again if the BNO085 ever resets) so mid-spell step corrections never distort gestures. Stationary gyroscope zero-rate bias still updates automatically whenever the wand rests, and Game Rotation Vector ignores the magnetometer so household magnetic interference has no effect.
 
 Calibrate the assembled wand with the guided procedure in [Setup & Configuration §3](setup_and_configuration.md#3-bno085-imu-calibration-guided). It starts automatically on the first pickup until it has succeeded, or from the **Calibrate IMU** button in Home Assistant.

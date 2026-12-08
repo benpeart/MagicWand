@@ -39,7 +39,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 * **MCU:** Unexpected Maker **OMGS3** (`ESP32-S3-PICO-1-N8R2`: 8 MB QIO Flash, 2 MB Quad PSRAM, onboard MAX17048G+T10 I2C fuel gauge on `IO8`/`IO9`)
 * **IMU:** Adafruit 9-DOF **BNO085** over **3 MHz SPI** (`DI=IO6, SDA=IO5, SCL=IO4, CS=IO10, PS0/WAKE=IO12, RST=IO13, HINTN=IO14`; `100 Hz` Game Rotation Vector + Linear Accel + Calibrated Gyro, on-change Stability Classifier, and ~0.13 mA `SH2_STABILITY_DETECTOR` wake-on-motion Deep Sleep)
 * **Firmware:** ESP-IDF v5.5+ / FreeRTOS
-  * **Core 1:** BNO08x SPI/SH2 tasks + `gesture_task` (event-driven IMU segmentation, 64×4 arc-length normalization, zero-copy ping-pong queue, wake-on-motion Deep Sleep) + `inference_task` (TFLite Micro INT8)
+  * **Core 1:** BNO08x driver service task ([esp-bno08x-sh2](https://github.com/benpeart/esp-bno08x-sh2), CEVA's SH-2 library over SPI) + `gesture_task` (event-driven IMU segmentation, 64×4 arc-length normalization, zero-copy ping-pong queue, wake-on-motion Deep Sleep) + `inference_task` (TFLite Micro INT8)
   * **Core 0:** `wifi_mgr` + `wifi_supervisor` (settings, setup portal, connection supervision and roaming), `battery_fg` (OMGS3 MAX17048), `ha_task` (MQTT discovery & events) or `wifi_capture_task` (TCP training stream), and event-driven `led_status`
 
 ---
@@ -114,7 +114,6 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813, OMGS3 onboard LED or GPIO PWM backend)
 │   ├── haptic.cpp/.h               # Optional vibration motor pulse on accepted spells
 │   └── magic_wand.yaml             # Home Assistant dashboard card (event + battery + RSSI)
-├── components/esp32_BNO08x/        # Vendored BNO08x driver with PS0/WAKE & WoM sleep support
 ├── data/
 │   └── wifi_capture_gestures.py    # Real-time 2D spell visualizer & CSV capture server
 ├── training/

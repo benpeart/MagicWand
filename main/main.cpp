@@ -38,13 +38,13 @@ static void protect_active_pins_from_light_sleep(void)
 {
     const gpio_num_t active_pins[] = {
         // BNO085 SPI + Control (keep live across 100 Hz auto light-sleep)
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SCL),  // IO4
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_SDA),  // IO5
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_DI),   // IO6
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_CS),   // IO10
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_WAKE), // IO12
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_RST),  // IO13
-        static_cast<gpio_num_t>(CONFIG_ESP32_BNO08X_GPIO_HINT), // IO14
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_SCLK),  // IO4
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_MISO),  // IO5
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_MOSI),  // IO6
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_CS),    // IO10
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_WAKE),  // IO12
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_RST),   // IO13
+        static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_HINTN), // IO14
 
         // OMGS3 MAX17048 fuel gauge I2C bus
         GPIO_NUM_8, // I2C SDA
