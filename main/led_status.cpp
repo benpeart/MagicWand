@@ -4,9 +4,10 @@
 // What: turns abstract wand states (armed, casting, spell OK, ...) into RGB
 // colors/animations on whatever LED hardware this build has, selected in
 // menuconfig -> "Magic Wand Hardware":
-//   * LP5813    - custom PCB: TI LP5813 boost + matrix driver, 1-4 RGB LEDs
-//   * GPIO_PWM  - hand-wired prototype: 1 RGB LED switched by 3 MOSFETs
-//   * NONE      - no LED hardware; states are still tracked
+//   * LP5813         - custom PCB: TI LP5813 boost + matrix driver, 1-4 RGB LEDs
+//   * OMGS3_ONBOARD  - the OMGS3 module's own addressable LED (prototype)
+//   * GPIO_PWM       - plain LEDs on three GPIOs via LEDC PWM
+//   * NONE           - no LED hardware; states are still tracked
 //
 // Why it is structured this way:
 //   * Callers only ever say *what* the wand is doing; each backend implements
@@ -16,8 +17,9 @@
 //     (no periodic wakeups during Auto Light-Sleep), LED pins stay driven through
 //     light sleep so glows don't flicker, and before deep sleep everything is
 //     switched to its lowest-current state and latched there.
-//   * The OMGS3's onboard addressable LED is never used: it draws current even
-//     when dark, so it is permanently unpowered.
+//   * The OMGS3's onboard addressable LED draws current whenever it is powered,
+//     even when dark, so it is unpowered unless the OMGS3_ONBOARD backend is
+//     showing a color.
 // =========================================================================
 #include "led_status.h"
 #include "freertos/FreeRTOS.h"
@@ -32,6 +34,9 @@
 
 #if CONFIG_WAND_LED_BACKEND_GPIO_PWM
 #include "driver/ledc.h"
+#elif CONFIG_WAND_LED_BACKEND_OMGS3_ONBOARD
+#include "driver/rmt_tx.h"
+#include "esp_rom_sys.h"
 #elif CONFIG_WAND_LED_BACKEND_LP5813
 #include "driver/i2c_master.h"
 #include "battery_fg.h"
@@ -40,10 +45,11 @@
 static const char *TAG = "led_status";
 
 // =========================================================================
-// OMGS3 Onboard WS2812B (always gated off)
+// OMGS3 Onboard WS2812B
 // =========================================================================
 // The OMGS3 schematic wires the WS2812B1515's VDD directly to IO34 (RGB_PWR) and
-// DI to IO35 (RGB_DATA). Driving both LOW removes its quiescent current entirely.
+// DI to IO35 (RGB_DATA). Driving both LOW removes its quiescent current entirely;
+// that is their state except while the OMGS3_ONBOARD backend shows a color.
 #define OMGS3_ONBOARD_RGB_PWR_GPIO  GPIO_NUM_34
 #define OMGS3_ONBOARD_RGB_DATA_GPIO GPIO_NUM_35
 
@@ -70,12 +76,13 @@ static int64_t s_flash_until_us = 0;
 static volatile bool s_powered_off = false;
 
 // =========================================================================
-// Backend: Prototype plain RGB LED via 3 low-side N-MOSFETs (LEDC PWM)
+// Backend: plain LEDs on three GPIOs (LEDC PWM)
 // =========================================================================
 #if CONFIG_WAND_LED_BACKEND_GPIO_PWM
-// The LED's common anode sits on VBAT because green/blue need more than 3.3 V;
-// each color's brightness is the PWM duty of its MOSFET. Brightness therefore
-// drifts with battery voltage, which the LP5813 backend avoids.
+// Each color's brightness is the PWM duty of its GPIO, which lights an LED
+// through a series resistor or switches a low-side N-MOSFET (needed when the
+// LED's anode is on VBAT, since green/blue need more than 3.3 V). Brightness
+// follows the supply voltage, which the LP5813 backend avoids.
 
 static const gpio_num_t s_pwm_pins[3] = {
     static_cast<gpio_num_t>(CONFIG_WAND_LED_R_GPIO),
@@ -135,7 +142,7 @@ static void hw_init(void)
         ESP_ERROR_CHECK(ledc_channel_config(&ch_cfg));
     }
     s_hw_ready = true;
-    ESP_LOGI(TAG, "Prototype RGB LED on LEDC (R=%d, G=%d, B=%d)",
+    ESP_LOGI(TAG, "GPIO PWM LEDs on LEDC (R=%d, G=%d, B=%d)",
              (int)s_pwm_pins[0], (int)s_pwm_pins[1], (int)s_pwm_pins[2]);
 }
 
@@ -147,8 +154,8 @@ static void hw_protect_from_light_sleep(void)
 
 static void hw_power_off(void)
 {
-    // MOSFET gates LOW (LED off) and held through deep sleep; the external
-    // 100 k gate pull-downs keep them off if the ESP32-S3 is unpowered.
+    // Pins at their "off" level and held through deep sleep (with MOSFETs, their
+    // 100 k gate pull-downs keep them off if the ESP32-S3 is unpowered).
     const uint32_t off_level = WAND_LED_ACTIVE_LOW ? 1u : 0u;
     for (int ch = 0; ch < 3; ch++)
     {
@@ -158,6 +165,187 @@ static void hw_power_off(void)
         gpio_set_direction(s_pwm_pins[ch], GPIO_MODE_OUTPUT);
         gpio_hold_en(s_pwm_pins[ch]);
     }
+}
+
+// =========================================================================
+// Backend: OMGS3 onboard WS2812B-1515 (RMT)
+// =========================================================================
+#elif CONFIG_WAND_LED_BACKEND_OMGS3_ONBOARD
+// A WS2812 latches the last color it was sent and keeps showing it with no
+// further signal, so the RMT runs only for the ~30 us one color takes to send.
+// The channel is enabled just for that, because an enabled RMT channel holds a
+// power-management lock that blocks Auto Light-Sleep. IO34 powers the LED only
+// while it shows a color: powered, it draws ~0.5-1 mA even when black.
+
+// WS2812B bit timings (datasheet: T0H 0.4 us, T0L 0.85 us, T1H 0.8 us,
+// T1L 0.45 us, each +/-150 ns) at a 0.1 us RMT tick.
+#define ONBOARD_RMT_RESOLUTION_HZ 10000000
+#define ONBOARD_T0H_TICKS         4
+#define ONBOARD_T0L_TICKS         8
+#define ONBOARD_T1H_TICKS         8
+#define ONBOARD_T1L_TICKS         4
+// The LED latches a color after the data line has been LOW this long.
+#define ONBOARD_RESET_US          300
+// Time for the LED's controller to start after IO34 powers it.
+#define ONBOARD_POWER_UP_US       1000
+#define ONBOARD_TX_TIMEOUT_MS     10
+
+static rmt_channel_handle_t s_rmt_chan = NULL;
+static rmt_encoder_handle_t s_rmt_encoder = NULL;
+static bool s_hw_ready = false;
+static bool s_led_powered = false;
+static uint8_t s_shown_rgb[3] = {0, 0, 0};
+static int64_t s_last_frame_us = 0;
+static bool s_tx_error_logged = false;
+
+// Scales a state color by the configured brightness, keeping any non-zero
+// channel at least 1 so dim states (the ARMED glow) never disappear.
+static uint8_t onboard_scale(uint8_t v)
+{
+    if (v == 0)
+        return 0;
+    uint32_t scaled = ((uint32_t)v * CONFIG_WAND_ONBOARD_LED_BRIGHTNESS + 50u) / 100u;
+    return (uint8_t)(scaled > 0 ? scaled : 1);
+}
+
+// Sends one color frame. Returns once the LED has received it.
+static esp_err_t onboard_send(const uint8_t rgb[3])
+{
+#if CONFIG_WAND_ONBOARD_LED_ORDER_RGB
+    const uint8_t frame[3] = {rgb[0], rgb[1], rgb[2]};
+#else
+    const uint8_t frame[3] = {rgb[1], rgb[0], rgb[2]}; // WS2812B expects G, R, B
+#endif
+    // Frames closer together than the reset time would merge into one.
+    int64_t since_last = esp_timer_get_time() - s_last_frame_us;
+    if (since_last < ONBOARD_RESET_US)
+        esp_rom_delay_us((uint32_t)(ONBOARD_RESET_US - since_last));
+
+    esp_err_t err = rmt_enable(s_rmt_chan);
+    if (err == ESP_OK)
+    {
+        rmt_transmit_config_t tx_cfg = {};
+        err = rmt_transmit(s_rmt_chan, s_rmt_encoder, frame, sizeof(frame), &tx_cfg);
+        if (err == ESP_OK)
+            err = rmt_tx_wait_all_done(s_rmt_chan, ONBOARD_TX_TIMEOUT_MS);
+        rmt_disable(s_rmt_chan);
+    }
+    s_last_frame_us = esp_timer_get_time();
+    return err;
+}
+
+static void hw_set_rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    if (!s_hw_ready)
+        return;
+    const uint8_t rgb[3] = {onboard_scale(r), onboard_scale(g), onboard_scale(b)};
+
+    if ((rgb[0] | rgb[1] | rgb[2]) == 0)
+    {
+        // Dark: cut the LED's power instead of sending black. The data line idles
+        // LOW, so the unpowered LED can't be fed through its data input.
+        gpio_set_level(OMGS3_ONBOARD_RGB_PWR_GPIO, 0);
+        s_led_powered = false;
+        memset(s_shown_rgb, 0, sizeof(s_shown_rgb));
+        return;
+    }
+
+    // Animations redraw every frame; skip resending an unchanged color.
+    if (s_led_powered && memcmp(rgb, s_shown_rgb, sizeof(rgb)) == 0)
+        return;
+
+    if (!s_led_powered)
+    {
+        gpio_set_level(OMGS3_ONBOARD_RGB_PWR_GPIO, 1);
+        s_led_powered = true;
+        esp_rom_delay_us(ONBOARD_POWER_UP_US);
+    }
+
+    esp_err_t err = onboard_send(rgb);
+    if (err == ESP_OK)
+    {
+        memcpy(s_shown_rgb, rgb, sizeof(rgb));
+    }
+    else if (!s_tx_error_logged)
+    {
+        s_tx_error_logged = true;
+        ESP_LOGW(TAG, "Onboard LED write failed: %s", esp_err_to_name(err));
+    }
+}
+
+// Runs after led_status_init() has released the deep-sleep holds and driven
+// IO34/IO35 LOW, so the LED starts unpowered.
+static void hw_init(void)
+{
+    rmt_tx_channel_config_t chan_cfg = {};
+    chan_cfg.gpio_num = OMGS3_ONBOARD_RGB_DATA_GPIO;
+    chan_cfg.clk_src = RMT_CLK_SRC_DEFAULT;
+    chan_cfg.resolution_hz = ONBOARD_RMT_RESOLUTION_HZ;
+    chan_cfg.mem_block_symbols = SOC_RMT_MEM_WORDS_PER_CHANNEL;
+    chan_cfg.trans_queue_depth = 1;
+    esp_err_t err = rmt_new_tx_channel(&chan_cfg, &s_rmt_chan);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Onboard LED: no RMT channel (%s); LED in logical-only mode", esp_err_to_name(err));
+        s_rmt_chan = NULL;
+        return;
+    }
+
+    rmt_bytes_encoder_config_t enc_cfg = {};
+    enc_cfg.bit0.duration0 = ONBOARD_T0H_TICKS;
+    enc_cfg.bit0.level0 = 1;
+    enc_cfg.bit0.duration1 = ONBOARD_T0L_TICKS;
+    enc_cfg.bit0.level1 = 0;
+    enc_cfg.bit1.duration0 = ONBOARD_T1H_TICKS;
+    enc_cfg.bit1.level0 = 1;
+    enc_cfg.bit1.duration1 = ONBOARD_T1L_TICKS;
+    enc_cfg.bit1.level1 = 0;
+    enc_cfg.flags.msb_first = 1;
+    err = rmt_new_bytes_encoder(&enc_cfg, &s_rmt_encoder);
+    if (err != ESP_OK)
+    {
+        ESP_LOGE(TAG, "Onboard LED: no RMT encoder (%s); LED in logical-only mode", esp_err_to_name(err));
+        rmt_del_channel(s_rmt_chan);
+        s_rmt_chan = NULL;
+        s_rmt_encoder = NULL;
+        return;
+    }
+
+    // IO34 is the LED's whole supply; the strongest drive keeps its voltage up.
+    gpio_set_drive_capability(OMGS3_ONBOARD_RGB_PWR_GPIO, GPIO_DRIVE_CAP_3);
+
+    s_hw_ready = true;
+    ESP_LOGI(TAG, "OMGS3 onboard LED ready (brightness %d%%, %s order)",
+             CONFIG_WAND_ONBOARD_LED_BRIGHTNESS,
+#if CONFIG_WAND_ONBOARD_LED_ORDER_RGB
+             "RGB"
+#else
+             "GRB"
+#endif
+    );
+}
+
+// IO34/IO35 are already kept driven through Auto Light-Sleep by
+// led_status_protect_from_light_sleep(), so a lit LED stays lit.
+static void hw_protect_from_light_sleep(void) {}
+
+// Unpowers the LED and frees the RMT channel, which hands IO35 back so
+// led_status_power_off() can drive it LOW and hold it through deep sleep.
+static void hw_power_off(void)
+{
+    gpio_set_level(OMGS3_ONBOARD_RGB_PWR_GPIO, 0);
+    s_led_powered = false;
+    if (s_rmt_chan)
+    {
+        rmt_del_channel(s_rmt_chan);
+        s_rmt_chan = NULL;
+    }
+    if (s_rmt_encoder)
+    {
+        rmt_del_encoder(s_rmt_encoder);
+        s_rmt_encoder = NULL;
+    }
+    s_hw_ready = false;
 }
 
 // =========================================================================
@@ -404,7 +592,7 @@ static void hw_power_off(void)
         lp5813_write_u8(LP5813_REG_CHIP_EN, 0x00);
     }
     // EN LOW = 0.1 uA shutdown with VOUT disconnected from VBAT. Held through deep
-    // sleep (EN is an RTC GPIO); the 100 k pull-down covers the stand-switch "off".
+    // sleep (EN is an RTC GPIO); the 100 k pull-down covers boot and reset.
     gpio_set_level(LP5813_EN_GPIO, 0);
     gpio_hold_en(LP5813_EN_GPIO);
     s_hw_ready = false;
@@ -434,6 +622,7 @@ static bool is_animated_state(WandLedState st)
     case WAND_LED_OFF:
     case WAND_LED_ARMED:
     case WAND_LED_SPELL_OK:
+    case WAND_LED_CALIBRATING_REST:
         return false;
     default:
         return true;
@@ -503,6 +692,11 @@ static void render_state(WandLedState st, uint32_t phase_ms)
         hw_set_rgb(v, 0, v); // Magenta pulse
         break;
     }
+
+    case WAND_LED_CALIBRATING_REST:
+        // Same magenta, but steady: the pulse stopping is the cue to put it down
+        hw_set_rgb(120, 0, 120);
+        break;
 
     case WAND_LED_LOW_BATTERY:
     {
@@ -579,8 +773,8 @@ static void led_status_task(void *arg)
     }
 }
 
-// Unpowers the OMGS3's onboard addressable LED. It is unused, and powered it
-// draws current even when showing black, so it stays off for good.
+// Unpowers the OMGS3's onboard addressable LED (both pins plain GPIO outputs,
+// LOW). Powered, it draws current even when showing black.
 static void gate_omgs3_onboard_rgb_off(void)
 {
     gpio_config_t cfg = {};
@@ -655,7 +849,7 @@ void led_status_set_overlay(WandLedState state)
 
 const char *led_status_hw_state(void)
 {
-#if CONFIG_WAND_LED_BACKEND_LP5813
+#if CONFIG_WAND_LED_BACKEND_LP5813 || CONFIG_WAND_LED_BACKEND_OMGS3_ONBOARD
     return s_hw_ready ? "ok" : "fault";
 #elif CONFIG_WAND_LED_BACKEND_GPIO_PWM
     return "ok";
@@ -682,7 +876,7 @@ void led_status_power_off(void)
 {
     if (s_led_lock)
     {
-        // Taking the lock guarantees the LED task is not mid-render (I2C/LEDC write)
+        // Taking the lock guarantees the LED task is not mid-render (I2C/LEDC/RMT write)
         xSemaphoreTake(s_led_lock, portMAX_DELAY);
         s_powered_off = true;
         s_base_state = WAND_LED_OFF;
@@ -698,9 +892,9 @@ void led_status_power_off(void)
     }
 
     // Drive and hold OMGS3 onboard WS2812B pins LOW through deep sleep
-    // (requires gpio_deep_sleep_hold_en() before esp_deep_sleep_start() since IO34/IO35 are non-RTC)
-    gpio_set_level(OMGS3_ONBOARD_RGB_DATA_GPIO, 0);
-    gpio_set_level(OMGS3_ONBOARD_RGB_PWR_GPIO, 0);
+    // (requires gpio_deep_sleep_hold_en() before esp_deep_sleep_start() since IO34/IO35 are non-RTC).
+    // Reconfiguring as plain GPIO outputs first covers IO35 having been an RMT output.
+    gate_omgs3_onboard_rgb_off();
     gpio_hold_en(OMGS3_ONBOARD_RGB_DATA_GPIO);
     gpio_hold_en(OMGS3_ONBOARD_RGB_PWR_GPIO);
 }

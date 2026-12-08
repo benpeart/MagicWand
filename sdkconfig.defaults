@@ -208,7 +208,9 @@ CONFIG_ESP32_BNO08X_SH2_HAL_SERVICE_TASK_AFFINITY=1
 # =========================================================================
 # Custom PCB: a TI LP5813 LED driver on the OMGS3's I2C bus (IO8/IO9), enable
 # on IO1, driving up to 4 RGB LEDs. Per-color currents balance the white.
-# (The hand-wired prototype uses CONFIG_WAND_LED_BACKEND_GPIO_PWM instead.)
+# (For the hand-wired prototype, select CONFIG_WAND_LED_BACKEND_OMGS3_ONBOARD in
+# menuconfig to use the OMGS3's own LED; left at LP5813 it finds no chip, logs a
+# warning and runs without LEDs.)
 CONFIG_WAND_LED_BACKEND_LP5813=y
 CONFIG_WAND_LP5813_EN_GPIO=1
 CONFIG_WAND_LP5813_I2C_ADDR=0x50

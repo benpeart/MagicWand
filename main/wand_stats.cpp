@@ -18,7 +18,7 @@ static wand_stats_t s_stats = {};
 static SemaphoreHandle_t s_lock = NULL;
 
 // Counters change a few times per pickup at most, so writing through to NVS on
-// every change is cheap and means a stand-switch power cut never loses counts.
+// every change is cheap and means a reset or battery swap never loses counts.
 static void persist_locked(void)
 {
     nvs_handle_t h;

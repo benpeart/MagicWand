@@ -1,12 +1,12 @@
 # Magic Wand — Wi-Fi Connection Design
 
-Status: **implemented** (`wifi_supervisor`, `wifi_policy`, `wifi_mgr`, `ha_task`). This document explains why the wand's Wi-Fi works the way it does and how to configure the network for it. Where the implementation refined the original design, the text below describes the code as built.
+This document explains why the wand's Wi-Fi works the way it does and how to configure the network for it. The code is in `wifi_supervisor`, `wifi_policy`, `wifi_mgr` and `ha_task`.
 
 ## 1. Goals
 
 | Goal | What it means for the wand |
 | :--- | :--- |
-| **Fast** | Pickup → IP in ≈ 200–400 ms after deep sleep or a stand (cold) boot, so the connection is ready before the first spell finishes |
+| **Fast** | Pickup → IP in ≈ 200–400 ms after deep sleep or a cold boot, so the connection is ready before the first spell finishes |
 | **Reliable** | Detects every failure mode (link loss, no IP, bad credentials, AP gone, stuck driver) and repairs it on its own, escalating only as far as needed |
 | **Roams** | Moves to a stronger access point as the wand is carried around the house, without waiting for the link to die |
 | **Low power** | No polling: a healthy connection costs zero CPU wakeups beyond modem-sleep beacons; failures back off; a network outage can never drain the battery |
@@ -114,7 +114,7 @@ Up to **8 entries** for the configured SSID:
 | Success / failure counts | Prefer APs that work |
 | Benched-until | A BSSID that refused or failed is skipped for **5 min** |
 
-* Lives in RTC memory (survives deep sleep) and is mirrored to NVS (survives the stand switch's cold boot and battery swaps).
+* Lives in RTC memory (survives deep sleep) and is mirrored to NVS (survives cold boots: resets, firmware updates and battery swaps).
 * Written to NVS only when the table content changes, and at most once per successful connect, to limit flash wear.
 * Cleared when the SSID or password changes.
 
@@ -148,7 +148,7 @@ The diagram shows the logical flow. In the code the attempt kinds (fast connect,
 | `STOPPED` | Deep sleep or Wi-Fi intentionally off | Pickup / wake |
 
 Important rules:
-* **BSSID locking is per attempt.** The BSSID/channel is set for one targeted attempt and cleared afterwards, so the wand never stays bound to one AP (the current code has that bug).
+* **BSSID locking is per attempt.** The BSSID/channel is set for one targeted attempt and cleared afterwards, so the wand never stays bound to one AP.
 * `esp_wifi_set_storage(WIFI_STORAGE_RAM)`: the driver never writes its config to flash; the wand's own NVS keys are the only copy.
 * **At least 150 ms between attempts**, so a late event from the previous attempt can't be mistaken for the result of the next one.
 * APs from the table that a scan of their channel didn't see are ranked last, so a fast connect never targets an AP that is known to be off the air.
@@ -265,7 +265,7 @@ The wand sleeps most of the time, so diagnostics are published as **one retained
 | Spells | Cast / rejected counts (persisted) | Recognition quality over time |
 | LED | LED driver OK / fault | Missing LP5813 or a config error |
 
-**As implemented** (`main/ha_task.cpp`): the diag document carries `rssi`, `wifi_state`, `bssid`, `channel`, `ip`, `connect_ms`, `reconnects`, `roams`, `wifi_restarts` (rungs 3–5), `last_disc`, `rebooted_for_repair`, `voltage`, `charge_rate`, `charging`, `uptime_s`, `boots`, `wakes`, `reset_reason`, `last_crash`, `min_free_heap`, `led_driver`, `imu` (state), `imu_accuracy`, `imu_errors` (report timeouts), `cal_result`, `spells_cast` and `spells_rejected`. Battery % keeps its own retained topic. Bursts of events are coalesced to at most one diag message every 2 s. Discovery is retained and re-sent only when its content changes (hash stored in NVS, e.g. after a firmware update) or when Home Assistant announces a restart on `homeassistant/status`, so a normal wake publishes no discovery traffic.
+**Diag fields** (`main/ha_task.cpp`): the diag document carries `rssi`, `wifi_state`, `bssid`, `channel`, `ip`, `connect_ms`, `reconnects`, `roams`, `wifi_restarts` (rungs 3–5), `last_disc`, `rebooted_for_repair`, `voltage`, `charge_rate`, `charging`, `uptime_s`, `boots`, `wakes`, `reset_reason`, `last_crash`, `min_free_heap`, `led_driver`, `imu` (state), `imu_accuracy`, `imu_errors` (report timeouts), `cal_result`, `spells_cast` and `spells_rejected`. Battery % keeps its own retained topic. Bursts of events are coalesced to at most one diag message every 2 s. Discovery is retained and re-sent only when its content changes (hash stored in NVS, e.g. after a firmware update) or when Home Assistant announces a restart on `homeassistant/status`, so a normal wake publishes no discovery traffic.
 
 **Commands from HA (button entities).** The wand is asleep most of the time, so commands go out with QoS 1 to `wand/<device_id>/cmd`, and the wand uses a **persistent MQTT session** (`clean_session = false`, fixed client ID). The broker then holds a button press until the next pickup, and the wand acts on it once it is awake and idle.
 
@@ -317,11 +317,11 @@ Values are stored in NVS (`wand_cfg`); an absent key means "use the default". Ea
 
 The Wi-Fi and MQTT password defaults end up in `sdkconfig` in plain text, so keep them out of `sdkconfig.defaults` and version control, or leave them empty and use the portal.
 
-## 14. Other Fixes in `wifi_mgr`
+## 14. Other `wifi_mgr` Behavior
 
 * Stopping the portal waits for the captive-DNS task to release port 53, so the portal can re-open cleanly on the next pickup.
 * The static-IP path also sets DNS (the saved server, or the gateway); parse errors fall back to DHCP with a warning. The form rejects a partial static-IP set.
-* The setup page's scan no longer disconnects the station (the portal may be open from HA while online); it retries if the driver is busy.
+* The setup page's scan doesn't disconnect the station (the portal may be open from HA while online); it retries if the driver is busy.
 * Every NVS write on save is checked; a failure is reported to the phone instead of rebooting with half-saved settings.
 * NVS is initialized once, by `wand_stats_init()` at the top of `app_main`.
 
@@ -343,6 +343,6 @@ The Wi-Fi and MQTT password defaults end up in `sdkconfig` in plain text, so kee
 | DHCP disabled on the VLAN | `WAIT_IP` timeout → ladder; no "connected without IP" |
 | Walk between APs | `ROAMING` at ≈ −72 dBm, ≥ 8 dB better AP chosen; BSSID diagnostic changes |
 | Deep-sleep wake near a different AP | Fast connect to the cached AP, then a roam if weak; or a targeted scan if the cached AP is gone |
-| Stand cold boot | Fast connect from the NVS-mirrored table (no full scan) |
+| Cold boot (reset, update or battery swap) | Fast connect from the NVS-mirrored table (no full scan) |
 | Router off for 10 min | Backoff caps at 60 s; deep sleep still happens on the table; reconnects when the router returns |
 | Connect time | Pickup → IP ≈ 200–400 ms (fast path) |

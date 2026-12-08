@@ -28,7 +28,7 @@ extern "C" {
 #define CAL_POSE_MIN_ANGLE_DEG  45.0f  // Poses must differ by at least this much
 #define CAL_POSE_DRIFT_DEG      10.0f  // Moving more than this restarts the hold
 #define CAL_REST_MS             3000   // Final flat rest (gyro zero-rate bias)
-#define CAL_TIMEOUT_MS          60000  // Whole procedure
+#define CAL_TIMEOUT_MS          120000 // Whole procedure (2 min: posing by hand takes a while)
 
 // Stillness thresholds for a hand-held pose (hand tremor stays below these).
 #define CAL_STILL_GYRO_RAD_S    0.12f

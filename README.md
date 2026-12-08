@@ -48,7 +48,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 
 | Guide | What It Covers |
 | :--- | :--- |
-| [**Hardware Design & Power Guide**](docs/hardware_design.md) | OMGS3 pinout, prototype wiring, **complete custom-PCB schematic, netlist & BOM** (BNO086, LP5813 RGB LED driver, haptic, Hall stand switch, USB-C), LED states, low-power mods and Wake-on-Motion deep sleep. |
+| [**Hardware Design & Power Guide**](docs/hardware_design.md) | OMGS3 pinout, prototype wiring, **complete custom-PCB schematic, netlist & BOM** (BNO086, LP5813 RGB LED driver, haptic, USB-C), LED states, low-power mods and Wake-on-Motion deep sleep. |
 | [**PCB Design Prompt**](docs/pcb_design_prompt.md) | Ready-to-paste prompt for having Claude lay out the custom wand PCB (KiCad / EasyEDA Pro). |
 | [**Setup & Configuration**](docs/setup_and_configuration.md) | Development machine setup (ESP-IDF, Python venv), the `MagicWand-Setup-XXXX` Wi-Fi setup portal, the guided BNO085 calibration, and the Home Assistant entities, buttons and diagnostics. |
 | [**Firmware Updates (OTA)**](docs/ota_updates.md) | Updating a sealed wand over Wi-Fi: uploading a build from the settings page or the PC, signing, automatic rollback. |
@@ -99,6 +99,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── inference_task.cpp/.h       # TFLite Micro [1, 64, 1, 4] INT8 runner + margin filter
 │   ├── model.cpp/.h                # Auto-generated INT8 TFLite C++ model array
 │   ├── battery_fg.cpp/.h           # OMGS3 MAX17048 fuel gauge, VBUS reader, shared I2C bus
+│   ├── battery_guard.cpp/.h        # Low-battery shutdown and the periodic battery check while asleep
 │   ├── wifi_mgr.cpp/.h             # Networking API, saved settings, setup portal web page + captive DNS
 │   ├── wifi_supervisor.cpp/.h      # Station owner: fast connect, roaming, repair ladder, portal decisions
 │   ├── wifi_policy.c/.h            # Pure-C Wi-Fi decisions: reasons, AP ranking, backoff, ladder (host-tested)
@@ -110,7 +111,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── crash_summary.c/.h          # Pure-C one-line crash summary (host-tested)
 │   ├── wifi_capture_task.cpp/.h    # TCP 64x4 CSV streamer for training & live 2D verify
 │   ├── serial_capture_task.cpp/.h  # Optional UART 64x4 CSV streamer
-│   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813 or 3-MOSFET PWM backend)
+│   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813, OMGS3 onboard LED or GPIO PWM backend)
 │   ├── haptic.cpp/.h               # Optional vibration motor pulse on accepted spells
 │   └── magic_wand.yaml             # Home Assistant dashboard card (event + battery + RSSI)
 ├── components/esp32_BNO08x/        # Vendored BNO08x driver with PS0/WAKE & WoM sleep support

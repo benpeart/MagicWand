@@ -34,7 +34,7 @@ idf_component_register(
         esp32_BNO08x
 )
 
-# Status LED backend (LP5813 custom PCB / 3-MOSFET prototype / none), LP5813 options,
+# Status LED backend (LP5813 custom PCB / OMGS3 onboard LED / GPIO PWM / none), its options,
 # and the haptic motor GPIO are configured in main/Kconfig.projbuild
 # (idf.py menuconfig -> "Magic Wand Hardware"); defaults live in sdkconfig.defaults.
 

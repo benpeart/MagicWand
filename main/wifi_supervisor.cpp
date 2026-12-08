@@ -145,7 +145,7 @@ struct RebootRec
 static RTC_NOINIT_ATTR RebootRec s_reboot_rec;
 
 // Known-AP table: RTC copy survives deep sleep (instant fast-connect on wake);
-// the NVS copy survives the stand switch's cold boots.
+// the NVS copy survives cold boots (resets, updates, battery swaps).
 static RTC_DATA_ATTR wp_ap_table_t s_rtc_table;
 static wp_ap_table_t s_table;
 static bool s_table_dirty = false;

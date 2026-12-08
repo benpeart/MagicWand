@@ -7,3 +7,6 @@ build-retail/
 
 # Firmware signing key: never commit. Back it up somewhere safe (docs/ota_updates.md).
 secure_boot_signing_key.pem
+
+# Python virtual environment (docs/setup_and_configuration.md)
+.venv/

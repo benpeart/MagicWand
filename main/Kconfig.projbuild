@@ -4,21 +4,29 @@ menu "Magic Wand Hardware"
         prompt "Status LED driver"
         default WAND_LED_BACKEND_LP5813
         help
-            Selects how the wand's plain (non-addressable) common-anode RGB status LED(s)
-            are driven. See docs/hardware_design.md Section 2.3.
+            Selects how the wand's RGB status LED(s) are driven. See
+            docs/hardware_design.md Section 2.3 (prototype) and Section 4 (custom PCB).
 
         config WAND_LED_BACKEND_NONE
             bool "None (logical LED states only)"
             help
-                No external LED hardware. LED states are tracked but nothing is driven.
-                The OMGS3 onboard WS2812B is always gated off regardless of this setting.
+                No LED hardware. LED states are tracked but nothing is driven, and the
+                OMGS3's onboard addressable LED stays unpowered.
+
+        config WAND_LED_BACKEND_OMGS3_ONBOARD
+            bool "OMGS3 onboard addressable RGB LED (IO34 power, IO35 data)"
+            help
+                The WS2812B-1515 on the OMGS3 module itself: no wiring needed. Its
+                power pin (IO34) is switched on only while the LED shows a color,
+                because a powered WS2812 draws about 0.5-1 mA even when dark. Handy
+                for the hand-wired prototype; it doesn't model the custom PCB's power.
 
         config WAND_LED_BACKEND_GPIO_PWM
-            bool "Prototype: 1 RGB LED via 3 low-side N-MOSFETs (LEDC PWM)"
+            bool "Plain LEDs on GPIOs (LEDC PWM)"
             help
-                Hand-wired prototype: common anode on VBAT, each cathode (through its
-                series resistor) switched by a logic-level N-MOSFET whose gate is driven
-                by an LEDC PWM channel (default R=IO1, G=IO2, B=IO11).
+                Three GPIOs driven by LEDC PWM (default R=IO1, G=IO2, B=IO11), each
+                lighting a plain LED through its series resistor or switching a
+                low-side N-MOSFET. Not used by the current prototype.
 
         config WAND_LED_BACKEND_LP5813
             bool "Custom PCB: TI LP5813 boost + 4x3 TCM driver (1-4 RGB LEDs)"
@@ -30,19 +38,44 @@ menu "Magic Wand Hardware"
                 drives EN low, and continues in logical-only mode.
     endchoice
 
+    if WAND_LED_BACKEND_OMGS3_ONBOARD
+        config WAND_ONBOARD_LED_BRIGHTNESS
+            int "Onboard LED brightness (percent)"
+            range 1 100
+            default 50
+            help
+                Scales every state color. The LED is powered straight from a GPIO, so
+                keep this modest; the state colors already peak below full white.
+
+        choice WAND_ONBOARD_LED_ORDER
+            prompt "Onboard LED color byte order"
+            default WAND_ONBOARD_LED_ORDER_GRB
+            help
+                The OMGS3 schematic and Unexpected Maker's Arduino helper use a
+                WS2812B-1515 with the standard GRB order; their CircuitPython sample
+                uses RGB. If warm colors (such as the amber "rejected" blink)
+                look green, switch to RGB.
+
+            config WAND_ONBOARD_LED_ORDER_GRB
+                bool "GRB (standard WS2812B)"
+            config WAND_ONBOARD_LED_ORDER_RGB
+                bool "RGB"
+        endchoice
+    endif
+
     if WAND_LED_BACKEND_GPIO_PWM
         config WAND_LED_R_GPIO
-            int "Red channel MOSFET gate GPIO"
+            int "Red channel GPIO"
             range 0 48
             default 1
 
         config WAND_LED_G_GPIO
-            int "Green channel MOSFET gate GPIO"
+            int "Green channel GPIO"
             range 0 48
             default 2
 
         config WAND_LED_B_GPIO
-            int "Blue channel MOSFET gate GPIO"
+            int "Blue channel GPIO"
             range 0 48
             default 11
 
@@ -50,9 +83,8 @@ menu "Magic Wand Hardware"
             bool "Invert PWM (LED on when GPIO is LOW)"
             default n
             help
-                Leave disabled for the documented low-side N-MOSFET circuit (GPIO HIGH
-                turns the MOSFET and LED on). Enable only if a channel is wired so that
-                a LOW GPIO lights the LED.
+                Leave disabled when a HIGH GPIO lights the LED (LED to GND, or a
+                low-side N-MOSFET). Enable if a LOW GPIO lights it.
     endif
 
     if WAND_LED_BACKEND_LP5813
@@ -129,6 +161,39 @@ menu "Magic Wand Hardware"
         int "Haptic pulse length (ms)"
         range 10 500
         default 40
+
+    menu "Low-battery shutdown"
+        config WAND_BATTERY_SHUTDOWN_PCT
+            int "Shut down at or below this charge (%)"
+            range 0 50
+            default 5
+            help
+                On battery, the wand shuts down when the fuel gauge reports this
+                charge or less, so a wand left unused does not run its cell flat.
+                It stays off until USB power is connected. Ignored on USB power.
+
+        config WAND_BATTERY_SHUTDOWN_MV
+            int "Also shut down below this cell voltage (mV)"
+            range 2800 3700
+            default 3300
+            help
+                A second trigger in case the fuel gauge's charge estimate is off
+                for this cell. A Li-ion cell at rest below about 3.3 V is nearly
+                empty. While the wand is awake, two readings a minute apart must
+                both be low, so a brief dip under Wi-Fi load does not count.
+
+        config WAND_BATTERY_CHECK_INTERVAL_MIN
+            int "Battery check interval while asleep (minutes)"
+            range 5 1440
+            default 60
+            help
+                How often a sleeping wand wakes briefly to check the battery. In
+                wake-on-motion sleep this catches a wand slowly draining in a
+                drawer; after a low-battery shutdown it is how the wand notices
+                USB power (the USB sense pin cannot wake it), so it is also the
+                longest wait before a charging wand comes back on. Each check is
+                a short boot with no Wi-Fi.
+    endmenu
 
 endmenu
 

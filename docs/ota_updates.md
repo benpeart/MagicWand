@@ -36,13 +36,13 @@ If the key is lost, generate a new one and flash each wand once over USB. A wand
 
 ### 2.2 Partition layout (one USB flash)
 
-The partition table changed from one large app to two OTA slots, so the first flash of this firmware must be over USB:
+The flash holds two OTA app slots and a `coredump` partition for crash reports ([Build and Test](build_and_test.md#crash-reports)), as defined in `partitions.csv`. Only a USB flash writes the partition table, so install the firmware over USB once:
 
 ```powershell
 idf.py -p COMx flash
 ```
 
-`nvs` keeps its old offset and size, so Wi-Fi, Home Assistant and portal settings, known access points and statistics survive. Every later update can go over Wi-Fi. Version 2.3.8 added a `coredump` partition (crash reports, [Build and Test](build_and_test.md#crash-reports)) in space that was unused, so a wand set up earlier needs this USB flash once more to get it; until then everything else works and *Last crash* reads `not saved (needs one USB flash)`.
+`nvs` sits at ESP-IDF's default offset and size, so Wi-Fi, Home Assistant and portal settings, known access points and statistics survive the USB flash. Every later update can go over Wi-Fi. A wand whose partition table has no `coredump` partition runs normally, but *Last crash* reads `not saved (needs one USB flash)` until it gets this USB flash.
 
 ### 2.3 Wand settings
 

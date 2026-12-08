@@ -19,6 +19,7 @@
 #include "led_status.h"
 #include "haptic.h"
 #include "battery_fg.h"
+#include "battery_guard.h"
 #include "ota_update.h"
 #include "wifi_mgr.h"
 #include "ha_task.h"
@@ -82,6 +83,12 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 #endif
 
 #define DEEP_SLEEP_ON_TABLE_MS  45000 // Enter deep sleep after 45 s continuously ON_TABLE
+
+// Low-battery check while awake: two low readings this far apart shut the wand
+// down, so a brief voltage dip under Wi-Fi load is not enough.
+#define BATTERY_CHECK_PERIOD_US (60LL * 1000000LL)
+#define BATTERY_LOW_READINGS    2
+#define LOW_BATTERY_NOTICE_MS   1000 // Low-battery LED blink before shutting down
 
 // =========================================================================
 // BNO08x Instance & Static Buffers
@@ -237,6 +244,7 @@ static void run_guided_calibration(void)
                 break;
             case CAL_EVT_POSES_DONE:
                 ESP_LOGI(TAG, "Calibration poses done; lay the wand flat and still");
+                led_status_set_overlay(WAND_LED_CALIBRATING_REST); // Steady purple after the flash
                 led_status_flash(WAND_LED_SPELL_OK, 600);
                 haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS * 3);
                 break;
@@ -414,6 +422,47 @@ static void enter_deep_sleep(void)
         ESP_ERROR_CHECK(rtc_gpio_pullup_en(WAND_BNO_HINTN_GPIO));
     }
 
+    // 6. Also wake periodically to check the battery, in case the wand lies
+    //    untouched until the cell runs low (battery_guard_early_boot()).
+    battery_guard_arm(BATTERY_GUARD_SLEEP_MOTION);
+
+    esp_deep_sleep_start();
+}
+
+// =========================================================================
+// Low-Battery Shutdown
+// =========================================================================
+// Like enter_deep_sleep(), but the BNO08x sleeps with no wake sensor and only
+// the battery-check timer wakes the ESP32-S3, to look for USB power. The wand
+// stays off until USB power is connected, so the cell is never run flat.
+static void enter_low_battery_shutdown(bool imu_running)
+{
+    ESP_LOGW(TAG, "Battery critically low (%d%%, %.2f V) -> shutting down until USB power is connected",
+             battery_fg_read_percent(), battery_fg_read_voltage());
+
+    // Tell whoever is holding it, then stop networking (both are no-ops at boot,
+    // before Wi-Fi and Home Assistant have started).
+    led_status_flash(WAND_LED_LOW_BATTERY, LOW_BATTERY_NOTICE_MS);
+    vTaskDelay(pdMS_TO_TICKS(LOW_BATTERY_NOTICE_MS));
+    ha_task_prepare_sleep(pdMS_TO_TICKS(1500));
+    wifi_mgr_prepare_deep_sleep();
+
+    led_status_power_off();
+    haptic_power_off();
+    battery_fg_prepare_deep_sleep();
+
+    // SH-2 sleep with every sensor off: the IMU's lowest-power state.
+    if (imu_running)
+    {
+        imu.disable_all_reports();
+        if (!imu.sleep())
+            ESP_LOGW(TAG, "BNO08x sleep command failed; shutting down anyway");
+        vTaskDelay(pdMS_TO_TICKS(50)); // Let the hub finish answering before its pins are latched
+    }
+
+    latch_bno_pins_for_deep_sleep();
+    gpio_deep_sleep_hold_en();
+    battery_guard_arm(BATTERY_GUARD_SLEEP_SHUTDOWN);
     esp_deep_sleep_start();
 }
 
@@ -502,10 +551,27 @@ static void gesture_task(void *arg)
     bool imu_ready = false;
     BNO08xStability last_stability = BNO08xStability::UNDEFINED;
 
+    int64_t next_battery_check_ts = esp_timer_get_time() + BATTERY_CHECK_PERIOD_US;
+    int low_battery_readings = 0;
+
     led_status_set(WAND_LED_WAKING);
 
     for (;;)
     {
+        // Low-battery shutdown, checked before waiting for IMU data so a stalled
+        // IMU can't prevent it. Never in the middle of a spell or a firmware update.
+        const int64_t loop_ts = esp_timer_get_time();
+        if (loop_ts >= next_battery_check_ts)
+        {
+            next_battery_check_ts = loop_ts + BATTERY_CHECK_PERIOD_US;
+            low_battery_readings = battery_guard_is_critical() ? low_battery_readings + 1 : 0;
+            if (low_battery_readings >= BATTERY_LOW_READINGS && state != GestureState::ACTIVE &&
+                state != GestureState::COMPLETING && !ota_update_blocks_sleep())
+            {
+                enter_low_battery_shutdown(true);
+            }
+        }
+
         // Event-driven wakeup from BNO08x driver (avoids polling drift and enables tickless light sleep)
         if (!imu.data_available())
         {
@@ -816,7 +882,14 @@ void gesture_task_start(void)
              CONFIG_ESP32_BNO08X_GPIO_CS, CONFIG_ESP32_BNO08X_GPIO_WAKE, CONFIG_ESP32_BNO08X_GPIO_RST,
              CONFIG_ESP32_BNO08X_GPIO_HINT);
 
-    if (!imu.initialize())
+    const bool imu_ok = imu.initialize();
+
+    // A wand that boots (or wakes) on a nearly empty battery shuts down before
+    // Wi-Fi starts. Checked even without an IMU, so the cell is still protected.
+    if (battery_guard_is_critical())
+        enter_low_battery_shutdown(imu_ok);
+
+    if (!imu_ok)
     {
         ESP_LOGE(TAG, "BNO08x initialization failed!");
         s_imu_state = IMU_NOT_FOUND;
@@ -836,7 +909,7 @@ void gesture_task_start(void)
     // power-on/reset (not after every deep-sleep wake, which would be a nuisance).
     wand_stats_t stats;
     wand_stats_get(&stats);
-    if (wand_settings_get()->cal_prompt && !stats.cal_ok_ever && wake_cause != ESP_SLEEP_WAKEUP_EXT0)
+    if (wand_settings_get()->cal_prompt && !stats.cal_ok_ever && wake_cause == ESP_SLEEP_WAKEUP_UNDEFINED)
     {
         ESP_LOGW(TAG, "IMU has never been calibrated; calibration starts when the wand is picked up and held still");
         s_calibration_requested = true;

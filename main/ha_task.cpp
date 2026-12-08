@@ -45,8 +45,8 @@ static const char *TAG = "ha_task";
 
 // Device identity. The device ID and name are wand settings (setup portal);
 // the ID keys the topics, the MQTT client ID and the entity unique IDs.
-#define DEVICE_MANUF             "Ben"
-#define DEVICE_MODEL             "Gesture Wand v2 (OMGS3)"
+#define DEVICE_MANUF             "PeartCraft"
+#define DEVICE_MODEL             "Magic Wand v2 (OMGS3)"
 
 #define TOPIC_HA_BIRTH           "homeassistant/status"
 #define TOPIC_MAX                80

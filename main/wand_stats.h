@@ -4,8 +4,8 @@
 // Wand lifetime statistics
 //
 // What: small counters and the last IMU calibration result, kept in NVS so they
-// survive deep sleep, the stand switch's cold boots and battery swaps.
-// Why: once the wand is finished it lives in a drawer or on its stand; these
+// survive deep sleep, resets, firmware updates and battery swaps.
+// Why: once the wand is finished it spends most of its time lying in a drawer; these
 // numbers (published as Home Assistant diagnostics) are how you tell whether it
 // is crashing, how often it is used, how well spells are recognized, and whether
 // the IMU ever got calibrated, without attaching a serial cable.

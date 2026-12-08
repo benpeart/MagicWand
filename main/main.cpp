@@ -8,6 +8,7 @@
 #include "queues.h"
 #include "data_types.h"
 #include "battery_fg.h"
+#include "battery_guard.h"
 #include "led_status.h"
 #include "haptic.h"
 #include "wifi_mgr.h"
@@ -56,7 +57,7 @@ static void protect_active_pins_from_light_sleep(void)
     }
 
     // Protect OMGS3 onboard RGB pins (IO34/IO35), the status LED backend pins
-    // (LP5813 EN or the prototype PWM gates), and the haptic motor gate
+    // (LP5813 EN or the GPIO PWM pins), and the haptic motor gate
     led_status_protect_from_light_sleep();
     haptic_protect_from_light_sleep();
 }
@@ -94,6 +95,11 @@ extern "C" void app_main(void)
     // Logging only on USB power: decided before anything prints, so a wake on
     // battery writes nothing to a console nobody can read (usb_log.h).
     usb_log_update();
+
+    // After a battery-check timer wake: back to sleep unless the wand should
+    // boot. Runs before anything releases the deep-sleep pin holds.
+    battery_guard_early_boot();
+
     ESP_LOGI(TAG, "Entering app_main (mode=%s)",
              WAND_CAPTURE_MODE ? "TRAINING_CAPTURE" : "LIVE_INFERENCE_HA");
 

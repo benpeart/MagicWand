@@ -1,8 +1,8 @@
 # Flash layout for the 8 MB OMGS3: two firmware slots for over-the-air updates.
 # One slot runs while the other receives the next version, and the bootloader
-# can fall back to the previous one. nvs keeps the offset and size it had in
-# the old single-app layout, so saved settings, known access points and stats
-# survive the one-time USB flash that switches layouts. See docs/ota_updates.md.
+# can fall back to the previous one. nvs sits at ESP-IDF's default offset and
+# size, so saved settings, known access points and stats survive a USB flash
+# that writes this table. See docs/ota_updates.md.
 # Name,   Type, SubType, Offset,   Size
 nvs,      data, nvs,     0x9000,   0x6000
 otadata,  data, ota,     0xf000,   0x2000

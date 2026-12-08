@@ -112,7 +112,7 @@ or plug the wand in and read the whole dump (every task's stack and variables):
 idf.py -p COMx coredump-info      # coredump-debug opens GDB on it
 ```
 
-Wands updated only over Wi-Fi from before 2.3.8 show `not saved (needs one USB flash)`: the partition is added by `partitions.csv`, which only a USB flash installs. To clear a saved crash, erase the partition: `python -m esptool --chip esp32s3 -p COMx erase_region 0x620000 0x20000`.
+A wand whose partition table has no `coredump` partition shows `not saved (needs one USB flash)`: the partition is defined in `partitions.csv`, which only a USB flash installs. To clear a saved crash, erase the partition: `python -m esptool --chip esp32s3 -p COMx erase_region 0x620000 0x20000`.
 
 ---
 
