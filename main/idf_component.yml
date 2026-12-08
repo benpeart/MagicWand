@@ -1,8 +1,10 @@
 dependencies:
+  # Kept on 1.3.x: with 1.4.4, tensorflow/lite/schema/schema_generated.h
+  # (included by inference_task.cpp) is not found and the build fails.
   espressif/esp-tflite-micro:
-    version: '*'
+    version: '~1.3.5'
   # BNO085 driver (SPI, CEVA's SH-2 library). The component manager
   # downloads the tagged release into managed_components/.
   esp-bno08x-sh2:
     git: https://github.com/benpeart/esp-bno08x-sh2.git
-    version: v0.1.0
+    version: v0.1.1
