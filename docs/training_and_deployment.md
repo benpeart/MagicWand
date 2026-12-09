@@ -7,7 +7,7 @@ This guide covers the complete lifecycle: capturing a clean dataset, training an
 ## Part A: Capturing Training Data
 
 ### 1. Prepare the Wand & Capture Server
-1. Flash the wand in capture mode (`#define WAND_CAPTURE_MODE 1` in `main/main.cpp`). Deep sleep is automatically disabled in capture mode so the wand stays ready between casts.
+1. Flash the wand in capture mode (`#define WAND_CAPTURE_MODE 1` in `main/main.cpp`). Capture mode only redirects spells to your PC; Home Assistant diagnostics and deep sleep keep working. On USB power the wand stays awake; on battery it deep-sleeps after 45 s on the table and wakes when picked up, so pick it up a moment before casting.
 2. Verify TCP port `5000` is allowed through your PC firewall (and any inter-VLAN firewall rule if the wand sits on a separate IoT subnet).
 3. Activate your Python venv and start the capture server:
    ```bash

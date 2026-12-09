@@ -29,12 +29,9 @@ extern "C" {
  *      dx, dz) arc-length resampled GestureWindow and passes its pointer
  *      zero-copy via g_fusion_queue.
  *   5. Enters ESP32-S3 deep sleep (waking on BNO085 HINTN motion interrupt)
- *      after sustained ON_TABLE inactivity when deep sleep is enabled.
+ *      after sustained ON_TABLE inactivity.
  * -------------------------------------------------------------------------- */
 void gesture_task_start(void);
-
-// Enable or disable automatic ON_TABLE deep sleep (disabled in training capture mode).
-void gesture_task_set_allow_deep_sleep(bool allow);
 
 // Requests the guided accelerometer + gyroscope calibration (Home Assistant
 // "Calibrate IMU" button). It starts as soon as the wand is held still in the

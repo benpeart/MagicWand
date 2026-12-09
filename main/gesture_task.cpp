@@ -205,7 +205,6 @@ static int ring_count = 0;
 
 static RawImuSample capture_scratch[RING_CAPACITY];
 
-static volatile bool s_allow_deep_sleep = false;
 static volatile bool s_calibration_requested = false;
 
 // Diagnostics read by ha_task from another core: single aligned words, no lock needed.
@@ -773,8 +772,7 @@ static void gesture_task(void *arg)
         {
             if (on_table_since_ts == 0)
                 on_table_since_ts = now;
-            else if (s_allow_deep_sleep &&
-                     (now - on_table_since_ts) >= (int64_t)DEEP_SLEEP_ON_TABLE_MS * 1000LL)
+            else if ((now - on_table_since_ts) >= (int64_t)DEEP_SLEEP_ON_TABLE_MS * 1000LL)
             {
                 enter_deep_sleep();
                 on_table_since_ts = now;
@@ -942,11 +940,6 @@ static void gesture_task(void *arg)
         }
         }
     }
-}
-
-void gesture_task_set_allow_deep_sleep(bool allow)
-{
-    s_allow_deep_sleep = allow;
 }
 
 void gesture_task_request_calibration(void)

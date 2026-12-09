@@ -129,7 +129,7 @@ The pose logic lives in `main/imu_cal_guide.c` and is unit-tested on a PC (`test
 
 ## 4. Home Assistant
 
-The wand uses MQTT discovery, so it appears automatically as a device named **Magic Wand** once the broker settings are saved (§2A) and the firmware is built in live-inference mode (`WAND_CAPTURE_MODE 0` in `main/main.cpp`; the capture build doesn't run the Home Assistant task).
+The wand uses MQTT discovery, so it appears automatically as a device named **Magic Wand** once the broker settings are saved (§2A). This works in both firmware modes; in capture mode (`WAND_CAPTURE_MODE 1`) spells go to your PC instead of Home Assistant, so the **Spell** event only fires in recognize mode (`WAND_CAPTURE_MODE 0`).
 
 | Entity | Type | Notes |
 | :--- | :--- | :--- |

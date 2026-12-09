@@ -45,8 +45,10 @@ Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_
 ## 2. Build & Flash the ESP32-S3 Firmware
 
 1. Select the firmware mode in `main/main.cpp`:
-   * `#define WAND_CAPTURE_MODE 1` — **Training / Live 2D Verification Mode** (`gesture_task` + `wifi_capture_task`; deep sleep disabled)
-   * `#define WAND_CAPTURE_MODE 0` — **Live Home Assistant Inference Mode** (`gesture_task` + `inference_task` + `ha_task`; deep sleep enabled)
+   * `#define WAND_CAPTURE_MODE 1` — **Capture**: each spell is streamed to your PC (`wifi_capture_task`) for live 2D verification or training data.
+   * `#define WAND_CAPTURE_MODE 0` — **Recognize**: each spell goes to the TFLite Micro model (`inference_task`), and recognized spells are sent to Home Assistant.
+
+   The flag only chooses where spells go. Everything else runs in both modes: `gesture_task`, `ha_task` (Home Assistant diagnostics and buttons), deep sleep on battery, and firmware updates. So you can test the whole stack before you have trained a model.
 2. Set the target (first build or after modifying `sdkconfig.defaults`) and build:
    ```bash
    idf.py set-target esp32s3

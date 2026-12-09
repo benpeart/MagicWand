@@ -22,11 +22,14 @@
 #include "usb_log.h"
 
 // =========================================================================
-// Firmware Build Mode
-//   1 = Training-data capture mode (streams 64-pt 2D spells to Python over TCP)
-//   0 = Live inference + Home Assistant MQTT mode
+// Firmware Build Mode: chooses only where each captured spell goes. Everything
+// else (Home Assistant, diagnostics, deep sleep, firmware updates) runs in both.
+//   1 = Capture: stream the normalized 64-pt 2D spell to the PC over TCP
+//       (data/wifi_capture_gestures.py) for live viewing or training data
+//   0 = Recognize: run the TFLite Micro model and send recognized spells to
+//       Home Assistant
 // =========================================================================
-#define WAND_CAPTURE_MODE 0
+#define WAND_CAPTURE_MODE 1
 
 static const char *TAG = "main";
 
@@ -101,7 +104,7 @@ extern "C" void app_main(void)
     battery_guard_early_boot();
 
     ESP_LOGI(TAG, "Entering app_main (mode=%s)",
-             WAND_CAPTURE_MODE ? "TRAINING_CAPTURE" : "LIVE_INFERENCE_HA");
+             WAND_CAPTURE_MODE ? "CAPTURE_TO_PC" : "RECOGNIZE");
 
     // 0. Release global digital GPIO deep-sleep hold first (unlocks non-RTC pins
     //    such as OMGS3 IO34/IO35 and any future digital tip LEDs after deep sleep).
@@ -121,7 +124,6 @@ extern "C" void app_main(void)
 
     // Start IMU/gesture pipeline first (Core 1) so pickup settle overlaps
     // with Wi-Fi reconnect on Core 0.
-    gesture_task_set_allow_deep_sleep(WAND_CAPTURE_MODE == 0);
     gesture_task_start();
 
     // 2. Exempt all active peripheral pins from light-sleep isolation, THEN
@@ -132,17 +134,19 @@ extern "C" void app_main(void)
     // 3. Start networking (both firmware modes); non-blocking.
     ESP_ERROR_CHECK(wifi_mgr_init(false));
 
-    // Firmware updates: confirms a just-uploaded firmware once it is back online,
-    // or rolls it back. Healthy = MQTT too in live mode. (Uploads arrive through
-    // the web server in wifi_mgr.)
-    ota_update_start(WAND_CAPTURE_MODE == 0);
+    // Firmware updates: confirms a just-uploaded firmware once it is back online
+    // (Wi-Fi and MQTT), or rolls it back. (Uploads arrive through the web server
+    // in wifi_mgr.)
+    ota_update_start(true);
 
-    // 4. Start mode-specific downstream tasks.
-#if WAND_CAPTURE_MODE
-    wifi_capture_task_start();
-#else
-    inference_task_start();
+    // 4. Home Assistant: diagnostics, buttons and spell events, in both modes.
     ha_task_start();
+
+    // 5. The one mode-specific task: the consumer of g_fusion_queue.
+#if WAND_CAPTURE_MODE
+    wifi_capture_task_start(); // spells to the PC
+#else
+    inference_task_start(); // spells to the recognizer, then to Home Assistant
 #endif
 
     ESP_LOGI(TAG, "Exiting app_main");
