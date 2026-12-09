@@ -1,6 +1,7 @@
 #include "ha_task.h"
 #include "wifi_mgr.h"
 #include "battery_fg.h"
+#include "battery_state.h"
 #include "led_status.h"
 #include "haptic.h"
 #include "queues.h"
@@ -62,9 +63,16 @@ static char s_topic_cmd[TOPIC_MAX];
 #define CMD_CALIBRATE            "calibrate"
 #define CMD_WIFI_SETUP           "wifi_setup"
 
-// Battery and diagnostics are sent on connect, after spells and on notable
-// Wi-Fi events; this period is only the fallback while continuously awake.
+// Battery and diagnostics are sent on connect, after spells, on notable Wi-Fi
+// events and when USB power comes or goes; this period is only the fallback
+// while continuously awake. On USB power it is shorter so "Time to full" and
+// "Battery state" keep up while charging (the wand doesn't sleep on USB).
 #define STATUS_PERIOD_MS         (5 * 60 * 1000)
+#define STATUS_PERIOD_USB_MS     (60 * 1000)
+// USB power has no interrupt, so it is polled (cheap on USB; the 60 s poll on
+// battery matches wifi_mgr's).
+#define USB_POLL_MS              5000
+#define USB_POLL_BATTERY_MS      (60 * 1000)
 // Bursts of Wi-Fi events (a roam, a repair) collapse into one diagnostics publish.
 #define DIAG_MIN_INTERVAL_MS     2000
 #define LOW_BATTERY_THRESH_PCT   15
@@ -76,6 +84,10 @@ static char s_topic_cmd[TOPIC_MAX];
 static esp_mqtt_client_handle_t s_mqtt_client = NULL;
 static EventGroupHandle_t s_mqtt_events = NULL;
 static volatile int s_last_qos1_msg_id = -1;
+
+// USB power as last seen by ha_task, and when it was connected.
+static bool s_usb_power = false;
+static int64_t s_usb_since_us = 0;
 
 // Wakes ha_task out of its queue wait. The task blocks on g_gesture_queue, so a
 // GESTURE_NONE "sentinel" event is the cheapest wakeup that needs no polling.
@@ -124,6 +136,8 @@ typedef struct
     const char *dev_class;   // NULL if none
     const char *state_class; // NULL if none
     const char *icon;        // NULL if none
+    bool primary;            // shown with the device's sensors, not under Diagnostic
+    bool hidden;             // created disabled; enable it in Home Assistant when needed
 } diag_entity_t;
 
 static const diag_entity_t DIAG_ENTITIES[] = {
@@ -141,7 +155,9 @@ static const diag_entity_t DIAG_ENTITIES[] = {
     {"binary_sensor", "rebooted_for_repair", "Rebooted to repair WiFi", NULL, "problem", NULL, NULL},
     // Power
     {"sensor", "voltage", "Battery voltage", "V", "voltage", "measurement", NULL},
-    {"sensor", "charge_rate", "Battery charge rate", "%/h", NULL, "measurement", "mdi:battery-sync"},
+    {"sensor", "battery_state", "Battery state", NULL, NULL, NULL, "mdi:battery-charging", true},
+    {"sensor", "time_to_full", "Time to full", "min", "duration", "measurement", "mdi:battery-clock", true},
+    {"sensor", "charge_rate", "Battery charge/drain rate", "%/h", NULL, "measurement", "mdi:battery-sync", false, true},
     {"binary_sensor", "charging", "USB power", NULL, "plug", NULL, NULL},
     // System
     {"sensor", "uptime_s", "Uptime", "s", "duration", "measurement", NULL},
@@ -216,7 +232,7 @@ static void build_discovery(const char *id, discovery_sink_t sink, void *ctx)
         else
             snprintf(tmpl, sizeof(tmpl), "{{ value_json.%s }}", e->key);
 
-        char extra[192] = "";
+        char extra[256] = "";
         size_t off = 0;
         if (e->unit)
             off += snprintf(extra + off, sizeof(extra) - off, "\"unit_of_measurement\":\"%s\",", e->unit);
@@ -226,11 +242,15 @@ static void build_discovery(const char *id, discovery_sink_t sink, void *ctx)
             off += snprintf(extra + off, sizeof(extra) - off, "\"state_class\":\"%s\",", e->state_class);
         if (e->icon)
             off += snprintf(extra + off, sizeof(extra) - off, "\"icon\":\"%s\",", e->icon);
+        if (!e->primary)
+            off += snprintf(extra + off, sizeof(extra) - off, "\"entity_category\":\"diagnostic\",");
+        if (e->hidden)
+            off += snprintf(extra + off, sizeof(extra) - off, "\"enabled_by_default\":false,");
 
         snprintf(topic, sizeof(topic), "homeassistant/%s/%s/%s/config", e->component, id, e->key);
         snprintf(payload, sizeof(payload),
                  "{\"name\":\"%s\",\"state_topic\":\"%s/diag\",\"value_template\":\"%s\","
-                 "%s\"entity_category\":\"diagnostic\",\"unique_id\":\"%s_%s\",%s}",
+                 "%s\"unique_id\":\"%s_%s\",%s}",
                  e->name, base, tmpl, extra, id, e->key, s_device_block);
         sink(topic, payload, ctx);
     }
@@ -369,6 +389,15 @@ static int publish_diag(void)
 
     float volts = battery_fg_read_voltage();
     float crate = battery_fg_read_charge_rate();
+    int percent = battery_fg_read_percent();
+    uint32_t usb_secs = s_usb_power ? (uint32_t)((esp_timer_get_time() - s_usb_since_us) / 1000000LL) : 0;
+    battery_state_t bstate = battery_state_classify(s_usb_power, percent, crate, usb_secs);
+    int ttf = battery_time_to_full_min(bstate, percent, crate);
+    char ttf_str[12];
+    if (ttf >= 0)
+        snprintf(ttf_str, sizeof(ttf_str), "%d", ttf);
+    else
+        snprintf(ttf_str, sizeof(ttf_str), "null");
     char volts_str[12], crate_str[12];
     if (volts > 0.0f)
         snprintf(volts_str, sizeof(volts_str), "%.3f", volts);
@@ -394,6 +423,7 @@ static int publish_diag(void)
              "\"roams\":%" PRIu32 ",\"wifi_restarts\":%" PRIu32 ",\"last_disc\":\"%s\","
              "\"rebooted_for_repair\":%s,"
              "\"voltage\":%s,\"charge_rate\":%s,\"charging\":%s,"
+             "\"battery_state\":\"%s\",\"time_to_full\":%s,"
              "\"uptime_s\":%" PRIu32 ",\"boots\":%" PRIu32 ",\"wakes\":%" PRIu32 ","
              "\"reset_reason\":\"%s\",\"last_crash\":\"%s\",\"min_free_heap\":%" PRIu32 ",\"led_driver\":\"%s\","
              "\"imu\":\"%s\",\"imu_accuracy\":%s,\"imu_errors\":%" PRIu32 ",\"cal_result\":\"%s\","
@@ -403,7 +433,8 @@ static int publish_diag(void)
              (unsigned)w.channel, w.ip, w.connect_ms_last, w.reconnects,
              w.roams, restarts, w.last_disc_reason_str ? w.last_disc_reason_str : "none",
              w.rebooted_for_repair ? "true" : "false",
-             volts_str, crate_str, battery_fg_is_vbus_present() ? "true" : "false",
+             volts_str, crate_str, s_usb_power ? "true" : "false",
+             battery_state_name(bstate), ttf_str,
              (uint32_t)(esp_timer_get_time() / 1000000LL), st.boots, st.wakes,
              wand_stats_reset_reason_str(), crash_report_summary(), (uint32_t)esp_get_minimum_free_heap_size(),
              led_status_hw_state(),
@@ -636,6 +667,19 @@ static void perform_sleep_shutdown_in_owner_task(void)
 // Event-driven: blocks on g_gesture_queue until a spell, a wakeup sentinel
 // (MQTT connect, HA restart, diagnostics change, sleep request) or the next
 // fallback status time, so it adds no periodic wakeups to light sleep.
+// Polls USB power. Returns true when it was plugged in or unplugged since the
+// last call, and remembers when it was connected (for battery_state_classify()).
+static bool update_usb_power(void)
+{
+    bool usb = battery_fg_is_vbus_present();
+    if (usb == s_usb_power)
+        return false;
+    s_usb_power = usb;
+    if (usb)
+        s_usb_since_us = esp_timer_get_time();
+    return true;
+}
+
 static void ha_task(void *arg)
 {
     (void)arg;
@@ -652,6 +696,8 @@ static void ha_task(void *arg)
         }
     }
 
+    s_usb_power = battery_fg_is_vbus_present();
+    s_usb_since_us = esp_timer_get_time();
     mqtt_init();
 
     GestureEvent ev;
@@ -661,6 +707,10 @@ static void ha_task(void *arg)
 
     for (;;)
     {
+        if (update_usb_power())
+            xEventGroupSetBits(s_mqtt_events, DIAG_DIRTY_BIT); // Battery state changed
+        const TickType_t period = pdMS_TO_TICKS(s_usb_power ? STATUS_PERIOD_USB_MS : STATUS_PERIOD_MS);
+
         EventBits_t bits = xEventGroupGetBits(s_mqtt_events);
         if (bits & MQTT_SLEEP_REQ_BIT)
         {
@@ -671,7 +721,7 @@ static void ha_task(void *arg)
         }
 
         TickType_t now = xTaskGetTickCount();
-        TickType_t wait = pdMS_TO_TICKS(STATUS_PERIOD_MS);
+        TickType_t wait = period;
 
         if (bits & MQTT_CONNECTED_BIT)
         {
@@ -681,7 +731,7 @@ static void ha_task(void *arg)
                 publish_discovery_if_needed((bits & MQTT_DISCOVERY_FORCE) != 0);
             }
 
-            bool period_due = (now - last_status_tick) >= pdMS_TO_TICKS(STATUS_PERIOD_MS);
+            bool period_due = (now - last_status_tick) >= period;
             bool diag_due = (bits & DIAG_DIRTY_BIT) &&
                             (!diag_ever || (now - last_diag_tick) >= pdMS_TO_TICKS(DIAG_MIN_INTERVAL_MS));
             if (period_due || diag_due)
@@ -695,9 +745,14 @@ static void ha_task(void *arg)
                 wait = pdMS_TO_TICKS(DIAG_MIN_INTERVAL_MS) - (now - last_diag_tick);
             }
 
-            TickType_t to_period = pdMS_TO_TICKS(STATUS_PERIOD_MS) - (xTaskGetTickCount() - last_status_tick);
+            TickType_t elapsed = xTaskGetTickCount() - last_status_tick;
+            TickType_t to_period = elapsed < period ? period - elapsed : 0;
             if (to_period < wait)
                 wait = to_period;
+
+            TickType_t usb_poll = pdMS_TO_TICKS(s_usb_power ? USB_POLL_MS : USB_POLL_BATTERY_MS);
+            if (usb_poll < wait)
+                wait = usb_poll;
         }
         else
         {

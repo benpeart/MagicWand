@@ -135,9 +135,11 @@ The wand uses MQTT discovery, so it appears automatically as a device named **Ma
 | :--- | :--- | :--- |
 | Spell | Event | Fires for every recognized spell; attributes carry confidence, margin, battery and RSSI. Use it as an automation trigger |
 | Battery | Sensor | State of charge (%) |
+| Battery state | Sensor | `Charging`, `Full`, `Not charging` (on USB but not filling, e.g. a weak charger or a fault) or `On battery`. Updated within seconds of plugging in or unplugging, and every minute on USB |
+| Time to full | Sensor | Estimated minutes until full while charging, from the fuel gauge's charge rate. Empty when not charging and from 98%, where the charger slows down |
 | Calibrate IMU | Button | Starts the guided calibration (§3) |
 | Start WiFi setup | Button | Opens the setup portal while connected (§2A) |
-| ~27 diagnostics | Sensors / binary sensors | Wi-Fi (RSSI, access point, channel, IP, connect time, reconnects, roams, driver restarts, last disconnect reason), power (voltage, charge rate, USB power), system (uptime, boots, wakes, reset reason, last crash, free heap, LED driver), IMU (state: `ok` / `stalled` / `not_found`, accuracy, report timeouts, calibration result) and spell counts. Full list: [Wi-Fi Design](wifi_design.md) §11 |
+| ~27 diagnostics | Sensors / binary sensors | Wi-Fi (RSSI, access point, channel, IP, connect time, reconnects, roams, driver restarts, last disconnect reason), power (voltage, USB power, and a charge/drain rate in %/h that is created disabled; enable it in Home Assistant when debugging the battery), system (uptime, boots, wakes, reset reason, last crash, free heap, LED driver), IMU (state: `ok` / `stalled` / `not_found`, accuracy, report timeouts, calibration result) and spell counts. Full list: [Wi-Fi Design](wifi_design.md) §11 |
 
 All values are **retained** on the broker, so Home Assistant shows the last known values while the wand sleeps. Topics are under `wand/<device ID>/` (`spell`, `battery`, `diag`, `status`, `cmd`). If you change the device ID in the portal, the wand removes the entities it created under the old ID.
 

@@ -56,6 +56,9 @@ wand_host_test(ota_image
 wand_host_test(crash_summary
     SOURCES ${MAIN_DIR}/crash_summary.c test_crash_summary_host.c)
 
+wand_host_test(battery_state
+    SOURCES ${MAIN_DIR}/battery_state.c test_battery_state_host.c)
+
 # PowerShell checks (need pwsh 7): the firmware-upload tool against a mock
 # wand, and the partition/rollback/signing configuration updates depend on.
 find_program(PWSH_EXE pwsh)
