@@ -30,6 +30,7 @@ import numpy as np
 
 BASE_DIR = Path("data/raw")
 SOCKET_TIMEOUT = 5.0
+GUI_POLL_S = 0.1  # how often the plot window gets to repaint while waiting for a cast
 SAMPLES_PER_GESTURE = 64  # Must match INFERENCE_WINDOW_SAMPLES in main/data_types.h
 
 RECOMMENDED_LABELS = [
@@ -242,8 +243,16 @@ def plot_spell_2d(
     ax1d.legend(loc="upper right", fontsize=8.5)
 
     _gesture_fig.tight_layout()
-    _gesture_fig.canvas.draw_idle()
+    # Draw now, not draw_idle(): a scheduled redraw only runs when the GUI event
+    # loop next gets time, which made the window show the previous spell.
+    _gesture_fig.canvas.draw()
     plt.pause(0.05)
+
+
+def pump_gui() -> None:
+    """Let the plot window process its events (repaint, resize, close) between casts."""
+    if _gesture_fig is not None and plt.fignum_exists(_gesture_fig.number):
+        _gesture_fig.canvas.flush_events()
 
 
 def prompt_action() -> str:
@@ -295,12 +304,19 @@ def main() -> None:
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind((args.host, args.port))
     srv.listen(4)
+    # Wake up regularly while waiting for the wand so the plot window keeps
+    # repainting instead of freezing until the next spell arrives.
+    srv.settimeout(GUI_POLL_S)
     print(f"Listening on {args.host}:{args.port} — wave the wand! (Ctrl-C to stop)\n")
 
     saved_in_session = 0
     try:
         while True:
-            client, addr = srv.accept()
+            try:
+                client, addr = srv.accept()
+            except socket.timeout:
+                pump_gui()
+                continue
             client.settimeout(SOCKET_TIMEOUT)
             meta_line, header, samples = receive_gesture(client)
             client.close()
