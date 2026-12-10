@@ -507,7 +507,10 @@ static void enter_deep_sleep(uint32_t test_timer_s = 0, bool quiet = false, bool
     bno08x_wake_config_t wake = {};
     wake.sensor = SH2_STABILITY_DETECTOR;
     wake.interval_us = 100000UL;
-    wake.stable_wait_ms = 2000UL;
+    // The detector's first report ("entered stable") comes 0.5 to over 2.5 s
+    // after it is enabled. If it comes after the ESP32-S3 is asleep, it pulls
+    // HINTN low and wakes it at once. The wait ends as soon as it arrives.
+    wake.stable_wait_ms = 5000UL;
     wake.disable_other_sensors = true;
     esp_err_t err = bno08x_sleep_until_motion(&wake);
     if (err != ESP_OK)
