@@ -32,6 +32,10 @@ void ota_update_start(bool require_mqtt);
 // (sleeping then would reset the chip, which rolls it back).
 bool ota_update_blocks_sleep(void);
 
+// True while an upload is being written to flash. The writes stall the IMU
+// readings, and what comes through looks like motion (gesture_task ignores it).
+bool ota_update_receiving(void);
+
 // POST /update body = firmware image. Installs it and restarts the wand.
 // The caller has already checked the password.
 esp_err_t ota_update_handle_upload(httpd_req_t *req);

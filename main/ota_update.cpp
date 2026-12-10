@@ -248,6 +248,7 @@ void ota_update_start(bool require_mqtt)
 }
 
 bool ota_update_blocks_sleep(void) { return s_pending_verify || s_busy; }
+bool ota_update_receiving(void) { return s_busy; }
 
 size_t ota_update_version_json(char *buf, size_t len)
 {

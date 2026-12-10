@@ -788,6 +788,24 @@ static void gesture_task(void *arg)
 
         ring_push_sample(&s);
 
+        // Writing a firmware update to flash stalls the IMU readings, and what
+        // does come through looks like motion: an untouched wand would arm and
+        // cast a "spell". Ignore motion until the upload ends (a finished one
+        // restarts the wand; after a failed one it re-arms like after a pickup).
+        if (ota_update_receiving())
+        {
+            if (state != GestureState::SETTLING)
+            {
+                if (state == GestureState::ACTIVE || state == GestureState::COMPLETING)
+                    wifi_mgr_set_app_busy(false);
+                state = GestureState::SETTLING;
+                led_status_set(WAND_LED_WAKING);
+            }
+            settle_still_start_ts = 0;
+            on_table_since_ts = 0;
+            continue;
+        }
+
         // Track BNO085 stability classifier for pickup gating and ON_TABLE deep sleep
         const ImuStability stability = latest.stability;
         if (stability != last_stability)
