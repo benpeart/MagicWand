@@ -1,6 +1,6 @@
 dependencies:
   esp-bno08x-sh2:
-    component_hash: 726103d7146e26adbd55ce46d7696e117123bc7bbdbbc466e2e83fb33772505f
+    component_hash: 0fa1b04e146401f6a836cd2cf54d162f9fabf0ac942eadb5a292d39b10c9c55c
     dependencies:
     - name: idf
       version: '>=5.3'
@@ -8,7 +8,7 @@ dependencies:
       git: https://github.com/benpeart/esp-bno08x-sh2.git
       path: .
       type: git
-    version: f8104fbd17c0d20128d6ec101d0edce7f18a169f
+    version: f4fd8b429d8538ab7a1a9e936a571c93c0031f38
   espressif/esp-nn:
     component_hash: 8fbf80c68542745b9fe5b83f50f10c724b319fbb1e06becb78be7810ef54952a
     dependencies:
@@ -40,6 +40,6 @@ dependencies:
 direct_dependencies:
 - esp-bno08x-sh2
 - espressif/esp-tflite-micro
-manifest_hash: a8cd52be1931186d6d0af3233a85f0ad507bdc87b7a8f428d00e1f29e315c960
+manifest_hash: 05613cf831c75c63d9dfcfe36fbb68562caec6baf7c071737c241d2e80e0859d
 target: esp32s3
 version: 2.0.0

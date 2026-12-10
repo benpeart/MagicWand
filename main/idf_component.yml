@@ -5,4 +5,4 @@ dependencies:
   # downloads the tagged release into managed_components/.
   esp-bno08x-sh2:
     git: https://github.com/benpeart/esp-bno08x-sh2.git
-    version: v0.1.1
+    version: v0.2.1

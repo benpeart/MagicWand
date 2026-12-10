@@ -26,6 +26,7 @@
 #include "imu_cal_guide.h"
 #include "wand_stats.h"
 #include "wand_settings.h"
+#include "boot_profile.h"
 
 // =========================================================================
 // Task & Timing Configuration
@@ -206,6 +207,11 @@ static int ring_count = 0;
 static RawImuSample capture_scratch[RING_CAPACITY];
 
 static volatile bool s_calibration_requested = false;
+
+// Sleep test (boot_profile.h): seconds until the timer wake, 0 = none requested.
+static volatile uint32_t s_sleep_test_s = 0;
+static volatile bool s_sleep_test_quiet = false;
+static volatile bool s_sleep_test_motion = false;
 
 // Diagnostics read by ha_task from another core: single aligned words, no lock needed.
 static volatile uint8_t s_last_accuracy = IMU_ACCURACY_UNDEFINED;
@@ -454,7 +460,9 @@ static void latch_bno_pins_for_deep_sleep(void)
 // =========================================================================
 // Deep Sleep Entry (ON_TABLE inactivity)
 // =========================================================================
-static void enter_deep_sleep(void)
+// test_timer_s > 0: a sleep test (boot_profile.h). The wand also wakes on a timer
+// after that many seconds, and sleeps even on USB power with the web pages on.
+static void enter_deep_sleep(uint32_t test_timer_s = 0, bool quiet = false, bool test_motion = false)
 {
     if (WAND_BNO_HINTN_GPIO == GPIO_NUM_NC)
     {
@@ -472,7 +480,7 @@ static void enter_deep_sleep(void)
     // Nor during a firmware upload, while a new firmware is still unconfirmed
     // (a reset then would roll it back), or on USB power while the web pages
     // are offered on the home network (so the wand can be reached).
-    if (ota_update_blocks_sleep() || wifi_mgr_web_keeps_awake())
+    if (ota_update_blocks_sleep() || (test_timer_s == 0 && wifi_mgr_web_keeps_awake()))
     {
         ESP_LOGD(TAG, "Deep sleep deferred (firmware update or web access on USB power)");
         return;
@@ -483,6 +491,7 @@ static void enter_deep_sleep(void)
 
     // 1. Flush pending HA events on Core 0, then save the known-AP table and stop Wi-Fi cleanly
     ha_task_prepare_sleep(pdMS_TO_TICKS(1500));
+    wand_stats_flush(); // The wake counter (kept in RAM while awake)
     wifi_mgr_prepare_deep_sleep();
 
     // 2. Cut the status LED (LP5813 EN LOW / prototype gates LOW), the haptic gate,
@@ -517,8 +526,13 @@ static void enter_deep_sleep(void)
 
     // 5. Arm EXT0 active-LOW wakeup on HINTN (GPIO 14 = RTC_GPIO14) FIRST so the
     //    pin is switched to the RTC IO mux before configuring RTC pull resistors.
-    ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(WAND_BNO_HINTN_GPIO, 0));
-    if (rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
+    //    A sleep test wakes on its timer only, unless test_motion: then motion
+    //    can wake it too, as in a real sleep (a wake before the timer is a
+    //    motion wake, real or false).
+    const bool motion_wake = !test_timer_s || test_motion;
+    if (motion_wake)
+        ESP_ERROR_CHECK(esp_sleep_enable_ext0_wakeup(WAND_BNO_HINTN_GPIO, 0));
+    if (motion_wake && rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
     {
         ESP_ERROR_CHECK(rtc_gpio_pulldown_dis(WAND_BNO_HINTN_GPIO));
         ESP_ERROR_CHECK(rtc_gpio_pullup_en(WAND_BNO_HINTN_GPIO));
@@ -527,7 +541,11 @@ static void enter_deep_sleep(void)
     // 6. Also wake periodically to check the battery, in case the wand lies
     //    untouched until the cell runs low (battery_guard_early_boot()).
     battery_guard_arm(BATTERY_GUARD_SLEEP_MOTION);
+    if (test_timer_s)
+        esp_sleep_enable_timer_wakeup((uint64_t)test_timer_s * 1000000ULL); // replaces the battery-check timer
 
+    boot_profile_before_sleep(test_timer_s, quiet);
+    esp_deep_sleep_disable_rom_logging(); // Next wake only: the ROM's boot messages slow it
     esp_deep_sleep_start();
 }
 
@@ -547,6 +565,7 @@ static void enter_low_battery_shutdown(bool imu_running)
     led_status_flash(WAND_LED_LOW_BATTERY, LOW_BATTERY_NOTICE_MS);
     vTaskDelay(pdMS_TO_TICKS(LOW_BATTERY_NOTICE_MS));
     ha_task_prepare_sleep(pdMS_TO_TICKS(1500));
+    wand_stats_flush(); // The wake counter (kept in RAM while awake)
     wifi_mgr_prepare_deep_sleep();
 
     led_status_power_off();
@@ -571,6 +590,8 @@ static void enter_low_battery_shutdown(bool imu_running)
     }
     gpio_deep_sleep_hold_en();
     battery_guard_arm(BATTERY_GUARD_SLEEP_SHUTDOWN);
+    boot_profile_before_sleep(0, false);
+    esp_deep_sleep_disable_rom_logging(); // Next wake only: the ROM's boot messages slow it
     esp_deep_sleep_start();
 }
 
@@ -653,6 +674,8 @@ static void gesture_task(void *arg)
     int64_t cooldown_still_start_ts = 0;
     int64_t gesture_complete_deadline = 0;
     int64_t on_table_since_ts = 0;
+    int64_t armable_still_start_ts = 0; // boot profile: settle timing that ignores ON_TABLE
+    bool first_report = true;
     float smoothed_motion_energy = 0.0f;
 
     int samples_since_trigger = 0;
@@ -692,6 +715,21 @@ static void gesture_task(void *arg)
             continue;
         }
 
+        if (first_report)
+        {
+            first_report = false;
+            boot_profile_mark(BP_FIRST_REPORT);
+        }
+
+        if (s_sleep_test_s)
+        {
+            const uint32_t secs = s_sleep_test_s;
+            s_sleep_test_s = 0;
+            ESP_LOGI(TAG, "Sleep test: deep sleep with a %u s timer wake", (unsigned)secs);
+            enter_deep_sleep(secs, s_sleep_test_quiet, s_sleep_test_motion);
+            continue; // Sleep was refused (e.g. firmware update pending)
+        }
+
         int64_t now = esp_timer_get_time();
 
         // Calibration starts only once the wand is armed in the hand (IDLE, not on
@@ -726,6 +764,7 @@ static void gesture_task(void *arg)
         if (!imu_ready)
         {
             imu_ready = true;
+            boot_profile_mark(BP_QUAT_VALID);
             ESP_LOGI(TAG, "BNO08x quaternion valid (accuracy=%s), waiting for pickup settle",
                      imu_accuracy_str(game_rv.accuracy));
         }
@@ -790,6 +829,24 @@ static void gesture_task(void *arg)
         const bool motion_above_start = (smoothed_motion_energy > MOVING_START_THRESH);
         const bool motion_below_stop  = (smoothed_motion_energy < MOVING_STOP_THRESH);
 
+        // Boot profile: when the wand could first have armed if it were in hand
+        // (the same settle as SETTLING, without the ON_TABLE condition), so wake
+        // time can be measured with the wand lying on a desk.
+        if (armable_still_start_ts >= 0)
+        {
+            if (!motion_below_stop)
+                armable_still_start_ts = 0;
+            else if (armable_still_start_ts == 0)
+                armable_still_start_ts = now;
+            else if ((now - armable_still_start_ts) >= (int64_t)SETTLE_STILL_MS * 1000LL &&
+                     ring_count >= PRE_TRIGGER_SAMPLES)
+            {
+                boot_profile_mark(BP_ARMABLE);
+                ha_task_notify_diag_changed(); // ha_task sends the boot profile once MQTT is up
+                armable_still_start_ts = -1; // done for this boot
+            }
+        }
+
         // =====================================================================
         // State Machine
         // =====================================================================
@@ -804,6 +861,7 @@ static void gesture_task(void *arg)
                 else if ((now - settle_still_start_ts) >= (int64_t)SETTLE_STILL_MS * 1000LL &&
                          ring_count >= PRE_TRIGGER_SAMPLES)
                 {
+                    boot_profile_mark(BP_ARMED);
                     ESP_LOGI(TAG, "Settled -> IDLE (armed)");
                     state = GestureState::IDLE;
                     led_status_set(WAND_LED_ARMED);
@@ -942,6 +1000,13 @@ static void gesture_task(void *arg)
     }
 }
 
+void gesture_task_request_sleep_test(uint32_t seconds, bool quiet, bool motion)
+{
+    s_sleep_test_quiet = quiet;
+    s_sleep_test_motion = motion;
+    s_sleep_test_s = seconds;
+}
+
 void gesture_task_request_calibration(void)
 {
     s_calibration_requested = true;
@@ -971,15 +1036,17 @@ void gesture_task_get_diag(gesture_diag_t *out)
     }
 }
 
-void gesture_task_start(void)
+// gesture_imu_start() result, for gesture_task_start().
+static esp_err_t s_imu_err = ESP_ERR_INVALID_STATE;
+
+void gesture_imu_start(void)
 {
     // EXT0 wake left HINTN on the RTC IO mux; return it to the GPIO matrix
     // (bno08x_init() releases the other pins' deep-sleep holds itself)
     if (rtc_gpio_is_valid_gpio(WAND_BNO_HINTN_GPIO))
         rtc_gpio_deinit(WAND_BNO_HINTN_GPIO);
 
-    esp_sleep_wakeup_cause_t wake_cause = esp_sleep_get_wakeup_cause();
-    if (wake_cause == ESP_SLEEP_WAKEUP_EXT0)
+    if (esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_EXT0)
     {
         ESP_LOGI(TAG, "Woke from deep sleep via BNO085 wake-on-motion (HINTN GPIO %d)", (int)WAND_BNO_HINTN_GPIO);
     }
@@ -1000,8 +1067,27 @@ void gesture_task_start(void)
     imu_cfg.pin_wake = WAND_BNO_WAKE_GPIO;
     imu_cfg.task_priority = IMU_TASK_PRIORITY;
     imu_cfg.task_core = GESTURE_TASK_CORE; // Core 1, away from Wi-Fi on core 0
-    const esp_err_t imu_err = bno08x_init(&imu_cfg, on_imu_report, NULL, NULL);
-    const bool imu_ok = (imu_err == ESP_OK);
+    // After deep sleep the BNO085 is still running (asleep, watching for motion;
+    // see enter_deep_sleep()), so take it over instead of resetting it: a reset
+    // and reboot costs ~150 ms of wake time. The driver resets it if it doesn't answer.
+    imu_cfg.resume = (esp_reset_reason() == ESP_RST_DEEPSLEEP);
+    boot_profile_mark(BP_IMU_INIT_START);
+    s_imu_err = bno08x_init(&imu_cfg, on_imu_report, NULL, NULL);
+    if (s_imu_err != ESP_OK)
+        return; // Reported (and the battery still checked) by gesture_task_start()
+    boot_profile_mark(BP_IMU_INIT_DONE);
+
+    disable_dynamic_calibration();
+    set_reports();
+    // A resumed BNO085 still has its wake-on-motion stability detector enabled.
+    if (imu_cfg.resume && bno08x_disable_sensor(SH2_STABILITY_DETECTOR) != ESP_OK)
+        ESP_LOGW(TAG, "Failed to disable the BNO085 wake-on-motion detector");
+    boot_profile_mark(BP_REPORTS_ON);
+}
+
+void gesture_task_start(void)
+{
+    const bool imu_ok = (s_imu_err == ESP_OK);
 
     // A wand that boots (or wakes) on a nearly empty battery shuts down before
     // Wi-Fi starts. Checked even without an IMU, so the cell is still protected.
@@ -1010,19 +1096,17 @@ void gesture_task_start(void)
 
     if (!imu_ok)
     {
-        ESP_LOGE(TAG, "BNO08x initialization failed: %s", esp_err_to_name(imu_err));
+        ESP_LOGE(TAG, "BNO08x initialization failed: %s", esp_err_to_name(s_imu_err));
         s_imu_state = IMU_NOT_FOUND;
         return;
     }
-
-    disable_dynamic_calibration();
-    set_reports();
 
     // Until a guided calibration has succeeded, run it on the first pickup after a
     // power-on/reset (not after every deep-sleep wake, which would be a nuisance).
     wand_stats_t stats;
     wand_stats_get(&stats);
-    if (wand_settings_get()->cal_prompt && !stats.cal_ok_ever && wake_cause == ESP_SLEEP_WAKEUP_UNDEFINED)
+    if (wand_settings_get()->cal_prompt && !stats.cal_ok_ever &&
+        esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_UNDEFINED)
     {
         ESP_LOGW(TAG, "IMU has never been calibrated; calibration starts when the wand is picked up and held still");
         s_calibration_requested = true;

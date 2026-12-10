@@ -20,6 +20,7 @@
 #include "wifi_capture_task.h"
 #include "ota_update.h"
 #include "usb_log.h"
+#include "boot_profile.h"
 
 // =========================================================================
 // Firmware Build Mode: chooses only where each captured spell goes. Everything
@@ -95,6 +96,9 @@ static void configure_power_management(void)
 
 extern "C" void app_main(void)
 {
+    // Boot timing: why the chip woke and the first milestone (boot_profile.h).
+    boot_profile_early();
+
     // Logging only on USB power: decided before anything prints, so a wake on
     // battery writes nothing to a console nobody can read (usb_log.h).
     usb_log_update();
@@ -110,6 +114,11 @@ extern "C" void app_main(void)
     //    such as OMGS3 IO34/IO35 and any future digital tip LEDs after deep sleep).
     gpio_deep_sleep_hold_dis();
 
+    // The IMU before anything else: after its reports are turned on it takes
+    // ~90 ms to send the first one, time the setup below would otherwise add
+    // to the wake (NVS alone takes ~30 ms). gesture_task_start() finishes it.
+    gesture_imu_start();
+
     // NVS first: Wi-Fi settings, the known-AP table, calibration state and the
     // boot/wake/spell counters all live there, and gesture_task reads them.
     wand_stats_init();
@@ -122,8 +131,8 @@ extern "C" void app_main(void)
     haptic_init();
     queues_init();
 
-    // Start IMU/gesture pipeline first (Core 1) so pickup settle overlaps
-    // with Wi-Fi reconnect on Core 0.
+    // Start the gesture pipeline (Core 1) before Wi-Fi so pickup settle
+    // overlaps with Wi-Fi reconnect on Core 0.
     gesture_task_start();
 
     // 2. Exempt all active peripheral pins from light-sleep isolation, THEN

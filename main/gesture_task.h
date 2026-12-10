@@ -33,6 +33,21 @@ extern "C" {
  * -------------------------------------------------------------------------- */
 void gesture_task_start(void);
 
+/* --------------------------------------------------------------------------
+ * gesture_imu_start()
+ *
+ * Starts the BNO085 (resuming it without a reset after deep sleep) and turns
+ * its reports on. Call first in app_main, before NVS, the fuel gauge and the
+ * queues, so the IMU's start-up overlaps theirs; gesture_task_start() then
+ * finishes (battery check, calibration prompt, the task itself).
+ * -------------------------------------------------------------------------- */
+void gesture_imu_start(void);
+
+// Sleep test (boot_profile.h): deep-sleep as if put down, with an extra timer
+// wake after `seconds`, even on USB power. quiet: no logging on the next boot.
+// motion: motion can wake it too, as in a real sleep (to catch false wakes).
+void gesture_task_request_sleep_test(uint32_t seconds, bool quiet, bool motion);
+
 // Requests the guided accelerometer + gyroscope calibration (Home Assistant
 // "Calibrate IMU" button). It starts as soon as the wand is held still in the
 // hand, and is saved to the BNO085's flash only if the user completed the poses

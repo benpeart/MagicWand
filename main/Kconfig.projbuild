@@ -396,3 +396,22 @@ menu "Magic Wand Settings (defaults)"
     endmenu
 
 endmenu
+
+menu "Magic Wand Debug"
+
+    config WAND_SLEEP_TEST
+        bool "Sleep test command (boot/wake timing)"
+        default n
+        help
+            Accepts the MQTT command "sleep_test <seconds> [quiet] [motion]" on
+            wand/<id>/cmd: the wand goes into its normal wake-on-motion deep
+            sleep, even on USB power, and wakes on a timer after <seconds>.
+            Each boot sends its milestone times to wand/<id>/boot_profile
+            (main/boot_profile.h), so wake time can be measured repeatedly
+            without moving the wand. "quiet" turns logging off for the next
+            boot, as on battery. "motion" lets motion wake it too, as in a real
+            sleep, so false wakes show up as early wakes. On in development
+            builds (sdkconfig.defaults),
+            off in retail builds (sdkconfig.retail).
+
+endmenu

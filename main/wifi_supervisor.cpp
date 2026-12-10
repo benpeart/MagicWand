@@ -24,6 +24,7 @@
 #include "sdkconfig.h"
 #if CONFIG_ESP_WIFI_WNM_SUPPORT
 #include "esp_wnm.h"
+#include "boot_profile.h"
 #endif
 #include <string.h>
 #include <stdio.h>
@@ -1231,7 +1232,10 @@ static void on_driver_event(void *arg, esp_event_base_t base, int32_t id, void *
     else if (base == IP_EVENT)
     {
         if (id == IP_EVENT_STA_GOT_IP)
+        {
+            boot_profile_mark(BP_WIFI_UP);
             m.ev = Ev::GotIp;
+        }
         else if (id == IP_EVENT_STA_LOST_IP)
             m.ev = Ev::LostIp;
         else

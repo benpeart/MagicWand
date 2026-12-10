@@ -73,6 +73,11 @@ CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP=y
 # Bootloader prints only problems.
 CONFIG_BOOTLOADER_LOG_LEVEL_WARN=y
 
+# Calibrate the internal 136 kHz RTC clock over 256 cycles at start-up instead
+# of 1024 (~2 ms instead of ~7.5 ms of every wake), still within ~10 ppm:
+# plenty for the hourly battery-check timer.
+CONFIG_RTC_CLK_CAL_CYCLES=256
+
 # =========================================================================
 # CPU and scheduling
 # =========================================================================
@@ -172,7 +177,12 @@ CONFIG_ESP_COREDUMP_CHECK_BOOT=n
 # it. The retail build (sdkconfig.retail) compiles logging out entirely.
 CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y
 CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
-CONFIG_LOG_DEFAULT_LEVEL_INFO=y
+# Start-up prints only problems: those ~30 lines come before app_main, on
+# every wake and before usb_log can turn logging off, and cost wake time (on
+# battery, possibly the 50 ms wait). usb_log raises the level to Info once it
+# sees USB power, so the app's own logs are unchanged.
+CONFIG_LOG_DEFAULT_LEVEL_WARN=y
+CONFIG_LOG_MAXIMUM_LEVEL_INFO=y
 CONFIG_LOG_COLORS=y
 
 # =========================================================================
@@ -214,3 +224,6 @@ CONFIG_WAND_LP5813_DC_BLUE=200
 # Haptic motor on IO7: a short buzz confirms a spell or a calibration step.
 CONFIG_WAND_HAPTIC_GPIO=7
 CONFIG_WAND_HAPTIC_PULSE_MS=40
+
+# Boot/wake timing: MQTT "sleep_test" command (main/boot_profile.h). Off in retail.
+CONFIG_WAND_SLEEP_TEST=y

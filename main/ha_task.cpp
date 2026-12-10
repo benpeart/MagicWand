@@ -2,6 +2,7 @@
 #include "wifi_mgr.h"
 #include "battery_fg.h"
 #include "battery_state.h"
+#include "boot_profile.h"
 #include "led_status.h"
 #include "haptic.h"
 #include "queues.h"
@@ -58,6 +59,7 @@ static char s_topic_battery[TOPIC_MAX];
 static char s_topic_status[TOPIC_MAX];
 static char s_topic_diag[TOPIC_MAX];
 static char s_topic_cmd[TOPIC_MAX];
+static char s_topic_boot_profile[TOPIC_MAX];
 
 // Command payloads (Home Assistant button entities publish these to wand/<id>/cmd)
 #define CMD_CALIBRATE            "calibrate"
@@ -118,6 +120,7 @@ static void build_identity(void)
     snprintf(s_topic_status, sizeof(s_topic_status), "wand/%s/status", cfg->device_id);
     snprintf(s_topic_diag, sizeof(s_topic_diag), "wand/%s/diag", cfg->device_id);
     snprintf(s_topic_cmd, sizeof(s_topic_cmd), "wand/%s/cmd", cfg->device_id);
+    snprintf(s_topic_boot_profile, sizeof(s_topic_boot_profile), "wand/%s/boot_profile", cfg->device_id);
     // device_name passed sr_valid_text (no quotes/backslashes), so it is JSON-safe.
     // sw_version is the running firmware (version.txt), so HA shows updates.
     snprintf(s_device_block, sizeof(s_device_block),
@@ -542,6 +545,27 @@ static void handle_command(const esp_mqtt_event_handle_t event)
         ESP_LOGI(TAG, "Home Assistant: open Wi-Fi setup portal");
         wifi_mgr_request_portal();
     }
+#if CONFIG_WAND_SLEEP_TEST
+    else if (event->data_len > 10 && event->data_len < 40 && strncmp(event->data, "sleep_test", 10) == 0)
+    {
+        // "sleep_test <seconds> [quiet] [motion]" (boot_profile.h); not shown in Home Assistant.
+        char arg[40];
+        memcpy(arg, event->data, event->data_len);
+        arg[event->data_len] = '\0';
+        unsigned secs = 0;
+        if (sscanf(arg + 10, "%u", &secs) == 1 && secs >= 1 && secs <= 3600)
+        {
+            const bool quiet = strstr(arg, "quiet") != NULL;
+            const bool motion = strstr(arg, "motion") != NULL;
+            ESP_LOGI(TAG, "Sleep test: %u s%s%s", secs, quiet ? ", quiet" : "", motion ? ", motion wake on" : "");
+            gesture_task_request_sleep_test(secs, quiet, motion);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Bad sleep_test command '%s'", arg);
+        }
+    }
+#endif
     else
     {
         ESP_LOGW(TAG, "Unknown command '%.*s'", event->data_len, event->data);
@@ -560,6 +584,7 @@ static void mqtt_event_handler(void *handler_args,
     switch (event_id)
     {
     case MQTT_EVENT_CONNECTED:
+        boot_profile_mark(BP_MQTT_UP);
         ESP_LOGI(TAG, "MQTT connected (session %s)", event->session_present ? "resumed" : "new");
         xEventGroupSetBits(s_mqtt_events, MQTT_CONNECTED_BIT | MQTT_DISCOVERY_NEEDED | DIAG_DIRTY_BIT);
         esp_mqtt_client_publish(s_mqtt_client, s_topic_status, "online", 0, 1, true);
@@ -730,6 +755,10 @@ static void ha_task(void *arg)
                 xEventGroupClearBits(s_mqtt_events, MQTT_DISCOVERY_NEEDED | MQTT_DISCOVERY_FORCE);
                 publish_discovery_if_needed((bits & MQTT_DISCOVERY_FORCE) != 0);
             }
+
+            static char boot_report[640];
+            if (boot_profile_take_report(boot_report, sizeof(boot_report)))
+                esp_mqtt_client_publish(s_mqtt_client, s_topic_boot_profile, boot_report, 0, 1, true);
 
             bool period_due = (now - last_status_tick) >= period;
             bool diag_due = (bits & DIAG_DIRTY_BIT) &&

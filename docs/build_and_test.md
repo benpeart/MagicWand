@@ -116,6 +116,34 @@ idf.py -p COMx coredump-info      # coredump-debug opens GDB on it
 
 A wand whose partition table has no `coredump` partition shows `not saved (needs one USB flash)`: the partition is defined in `partitions.csv`, which only a USB flash installs. To clear a saved crash, erase the partition: `python -m esptool --chip esp32s3 -p COMx erase_region 0x620000 0x20000`.
 
+### Measuring Wake Time
+
+How soon a picked-up wand can take a spell depends on how fast it wakes from deep sleep. The USB log can't show that: the console drops in deep sleep, reconnects about a second after a wake, and printing slows the boot. Instead, every boot of a development build sends one JSON record to `wand/<id>/boot_profile` (retained, no Home Assistant entity) with the time each step was reached, in ms since the chip woke:
+
+| Field | Meaning |
+| --- | --- |
+| `cause` | `motion` (picked up), `sleep_test`, `battery_check` (timer wake), `power_on` or `restart` |
+| `slept_s`, `wake_to_app` | Time asleep; ms from the wake to `app_main` (timer wakes only) |
+| `imu_init` → `imu_up` | BNO085 start: about 2 ms when it is resumed after a deep sleep, about 170 ms when it has to be reset |
+| `first_report`, `quat_valid` | First IMU reading (the gyro needs about 90 ms to power up) |
+| `armable` | When the wand could arm if it were in hand: still for 250 ms, as for any spell |
+| `armed` | When it actually armed (`null` while it lies on the table) |
+| `wifi_up`, `mqtt_up` | Network up |
+
+`tools/boot_timing.py` collects these records (no Python packages needed). With `CONFIG_WAND_SLEEP_TEST` (on in `sdkconfig.defaults`, off in retail), it sends the MQTT command `sleep_test <seconds> [quiet] [motion]` to `wand/<id>/cmd`: the wand goes into its normal wake-on-motion deep sleep, even on USB power, and wakes on a timer, so it can be measured many times without anyone touching it.
+
+```powershell
+python tools/boot_timing.py --broker <broker IP> --cycles 20            # timer wakes; median and worst case per step
+python tools/boot_timing.py --broker <broker IP> --cycles 20 --quiet    # no logging on those boots, as on battery
+python tools/boot_timing.py --broker <broker IP> --cycles 10 --motion   # motion can wake it too: counts false (early) wakes
+python tools/boot_timing.py --broker <broker IP> --watch 10             # sends nothing: reports the next 10 real pickups
+```
+
+* **`--quiet`** times boots the way they run on battery: logging costs about 50 ms per wake.
+* **`--motion`** keeps the wake-on-motion sensor armed during the timed sleep. Leave the wand still: any wake before the timer is reported as `WOKE EARLY`, which is a false wake.
+* **`--watch N`** is for real use on battery: unplug the wand, let it sleep (45 s on the table), pick it up, and repeat. It shows whether the BNO085 was resumed or had to be reset, and when the wand armed. A motion wake has no timer to say when the chip woke, so the time before `app_main` is taken from `--boot-offset` (default 26 ms, measured on timer wakes).
+* **`--csv out.csv`** also writes every cycle to a file.
+
 ---
 
 ## 3. Live 2D Visual Verification (`--verify-only`)

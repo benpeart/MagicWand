@@ -44,6 +44,10 @@ typedef struct
 // the counters and counts this boot or deep-sleep wake. Call first in app_main.
 void wand_stats_init(void);
 
+// Saves counters not yet written to NVS (a deep-sleep wake is counted in RAM
+// only, to keep flash writes off the wake path). Call before deep sleep.
+void wand_stats_flush(void);
+
 void wand_stats_spell_cast(void);
 void wand_stats_spell_rejected(void);
 void wand_stats_set_calibration(wand_cal_result_t result, uint8_t accuracy);

@@ -83,6 +83,7 @@ if (Test-Path $retailPath) {
               'ESP_CONSOLE_|ESP_COREDUMP)'
     $bad = $retail | Where-Object { $_ -match $unsafe }
     Test-Case 'leaves safety checks, watchdogs, crash dumps, rollback, signing, the console and the flash layout alone' (-not $bad) "($($bad -join '; '))"
+    Test-Case 'sleep_test command off in retail' ($retail -contains '# CONFIG_WAND_SLEEP_TEST is not set')
     Test-Case 'no Wi-Fi or MQTT password in sdkconfig.retail' `
         (-not ($retail | Where-Object { $_ -match '^CONFIG_WAND_(WIFI|MQTT)_PASSWORD="[^"]+"' }))
 }

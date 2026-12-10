@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 #include "battery_fg.h"
+#include "boot_profile.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_attr.h"
@@ -54,6 +55,7 @@ static void sleep_again(battery_guard_sleep_t kind)
         rtc_gpio_pullup_en(BNO_HINTN_GPIO);
     }
     battery_guard_arm(kind);
+    esp_deep_sleep_disable_rom_logging(); // Next wake only: the ROM's boot messages slow it
     esp_deep_sleep_start();
 }
 
@@ -62,6 +64,10 @@ void battery_guard_early_boot(void)
     const bool armed = s_magic == GUARD_MAGIC;
     const battery_guard_sleep_t kind = (battery_guard_sleep_t)s_kind;
     s_magic = 0; // A normal boot starts clean; every sleep re-arms
+
+    // The timer wake of a sleep test is not a battery check: boot normally.
+    if (boot_profile_is_test_wake())
+        return;
 
     if (!armed || esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_TIMER)
         return;

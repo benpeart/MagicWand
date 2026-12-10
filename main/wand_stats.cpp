@@ -19,8 +19,14 @@ static SemaphoreHandle_t s_lock = NULL;
 
 // Counters change a few times per pickup at most, so writing through to NVS on
 // every change is cheap and means a reset or battery swap never loses counts.
+// The exception is the wake counter: a flash write costs ~40 ms of wake time,
+// so it is saved before the next deep sleep (wand_stats_flush()) or with the
+// next change; a reset or battery swap while awake loses only that wake.
+static bool s_dirty = false;
+
 static void persist_locked(void)
 {
+    s_dirty = false;
     nvs_handle_t h;
     if (nvs_open(STATS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK)
         return;
@@ -57,21 +63,39 @@ void wand_stats_init(void)
         nvs_close(h);
     }
 
-    if (esp_reset_reason() == ESP_RST_DEEPSLEEP)
+    const bool wake = (esp_reset_reason() == ESP_RST_DEEPSLEEP);
+    bool persist_now = !wake;
+    if (wake)
         s_stats.wakes++;
     else
         s_stats.boots++;
     if (s_stats.cal_result == WAND_CAL_RUNNING)
+    {
         s_stats.cal_result = WAND_CAL_FAILED_TIMEOUT; // Interrupted by a reset
+        persist_now = true;
+    }
 
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    persist_locked();
+    if (persist_now)
+        persist_locked();
+    else
+        s_dirty = true; // A wake: saved before the next sleep (wand_stats_flush())
     xSemaphoreGive(s_lock);
 
     ESP_LOGI(TAG, "boots=%lu wakes=%lu spells=%lu/%lu rejected, cal=%s, reset=%s",
              (unsigned long)s_stats.boots, (unsigned long)s_stats.wakes,
              (unsigned long)s_stats.spells_cast, (unsigned long)s_stats.spells_rejected,
              wand_stats_cal_result_str(s_stats.cal_result), wand_stats_reset_reason_str());
+}
+
+void wand_stats_flush(void)
+{
+    if (!s_lock)
+        return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_dirty)
+        persist_locked();
+    xSemaphoreGive(s_lock);
 }
 
 void wand_stats_spell_cast(void)
