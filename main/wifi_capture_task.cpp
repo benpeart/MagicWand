@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
+#include <fcntl.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -23,6 +24,9 @@ static const char *TAG = "wifi_capture_task";
 #define CAPTURE_TASK_CORE     0
 #define CAPTURE_TASK_PRIORITY 4
 #define CAPTURE_TASK_STACK    (6 * 1024)
+
+// The capture server is on the local network: it answers within milliseconds.
+#define CONNECT_TIMEOUT_MS    2000
 
 // Entire 64-row 4-channel CSV + metadata header fits easily in ~3.5 KB
 #define TX_BUF_SIZE           4096
@@ -53,12 +57,44 @@ static int connect_to_server(const char *host, uint16_t port)
         return -1;
     }
 
+    // A blocking connect() to an unreachable server waits out every SYN retry
+    // (~18 s), holding up the spells queued behind it and flashing the reject
+    // long after the cast. Connect without blocking and give up after
+    // CONNECT_TIMEOUT_MS instead.
+    const int flags = fcntl(sock, F_GETFL, 0);
+    fcntl(sock, F_SETFL, flags | O_NONBLOCK);
+    int err = 0;
     if (connect(sock, (struct sockaddr *)&server_addr, sizeof(server_addr)) != 0)
     {
-        ESP_LOGE(TAG, "connect(%s:%u) failed: errno %d", host, (unsigned)port, errno);
+        err = errno;
+        if (err == EINPROGRESS)
+        {
+            fd_set wfds;
+            FD_ZERO(&wfds);
+            FD_SET(sock, &wfds);
+            struct timeval ctv = {.tv_sec = CONNECT_TIMEOUT_MS / 1000,
+                                  .tv_usec = (CONNECT_TIMEOUT_MS % 1000) * 1000};
+            const int ready = select(sock + 1, NULL, &wfds, NULL, &ctv);
+            if (ready > 0)
+            {
+                socklen_t len = sizeof(err);
+                if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+                    err = errno;
+            }
+            else
+            {
+                err = (ready == 0) ? ETIMEDOUT : errno;
+            }
+        }
+    }
+    if (err != 0)
+    {
+        ESP_LOGE(TAG, "connect(%s:%u) failed: %s", host, (unsigned)port,
+                 err == ETIMEDOUT ? "no answer" : strerror(err));
         close(sock);
         return -1;
     }
+    fcntl(sock, F_SETFL, flags); // Blocking again: send_all() relies on SO_SNDTIMEO
 
     return sock;
 }
