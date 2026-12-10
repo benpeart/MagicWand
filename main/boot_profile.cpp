@@ -86,7 +86,7 @@ bool boot_profile_quiet(void)
     return s_quiet;
 }
 
-static const char *cause_str(void)
+const char *boot_profile_cause(void)
 {
     if (s_test_wake)
         return "sleep_test";
@@ -126,7 +126,7 @@ bool boot_profile_take_report(char *buf, size_t len)
     // Times in ms since the chip started (esp_timer); "wake_to_app" adds the
     // part before esp_timer starts for sleep tests, where the wake time is known.
     int off = snprintf(buf, len, "{\"cause\":\"%s\",\"cycle\":%lu,\"quiet\":%s",
-                       cause_str(), (unsigned long)s_rtc_cycle, s_quiet ? "true" : "false");
+                       boot_profile_cause(), (unsigned long)s_rtc_cycle, s_quiet ? "true" : "false");
     if (s_slept_us >= 0 && off > 0 && (size_t)off < len)
         off += snprintf(buf + off, len - off, ",\"slept_s\":%.1f", s_slept_us / 1e6);
     if (s_wake_to_app_us >= 0 && off > 0 && (size_t)off < len)

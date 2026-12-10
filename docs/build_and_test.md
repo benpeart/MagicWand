@@ -144,6 +144,10 @@ python tools/boot_timing.py --broker <broker IP> --watch 10             # sends 
 * **`--watch N`** is for real use on battery: unplug the wand, let it sleep (45 s on the table), pick it up, and repeat. It shows whether the BNO085 was resumed or had to be reset, and when the wand armed. A motion wake has no timer to say when the chip woke, so the time before `app_main` is taken from `--boot-offset` (default 26 ms, measured on timer wakes).
 * **`--csv out.csv`** also writes every cycle to a file.
 
+### Measuring Battery Drain
+
+Battery drain per state (deep sleep, on the table, armed, casting) is worked out from the fuel gauge, without a meter. See [tools/power_log.md](../tools/power_log.md).
+
 ---
 
 ## 3. Live 2D Visual Verification (`--verify-only`)

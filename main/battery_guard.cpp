@@ -4,6 +4,7 @@
 
 #include "battery_fg.h"
 #include "boot_profile.h"
+#include "power_log.h"
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
 #include "esp_attr.h"
@@ -46,6 +47,7 @@ void battery_guard_arm(battery_guard_sleep_t kind)
 // sleep it is still watching for motion.
 static void sleep_again(battery_guard_sleep_t kind)
 {
+    power_log_check(kind == BATTERY_GUARD_SLEEP_SHUTDOWN); // Reads the gauge first: before hibernate
     battery_fg_prepare_deep_sleep();
     gpio_deep_sleep_hold_en();
     if (kind == BATTERY_GUARD_SLEEP_MOTION)

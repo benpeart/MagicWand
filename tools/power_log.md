@@ -1,0 +1,22 @@
+# Measuring Battery Drain
+
+The battery wires can't take a meter in series, so current is worked out from the MAX17048 fuel gauge instead. Every build (retail too) keeps a power log in RTC memory ([main/power_log.h](../main/power_log.h)). It holds the last 48 records and survives deep sleep and restarts, but not power loss. Each record has the charge (at the gauge's full 1/256 % resolution) and the cell voltage:
+
+| Record | Written | Also holds |
+| --- | --- | --- |
+| `W` wake | every boot, once the fuel gauge is up | why it booted (`motion`, `battery_check`, `sleep_test`, `restart`, ...) |
+| `S` sleep | just before deep sleep | ms awake, split into on the table, in hand, armed and casting, plus ms with Wi-Fi connected |
+| `C` check | hourly battery-check wake that goes straight back to sleep | ms awake for the check |
+
+Each boot sends the whole log to `wand/<id>/power` (retained). [power_log.py](power_log.py) collects it into a CSV and works out the drain (no Python packages needed to collect; numpy for the per-state fit):
+
+```powershell
+python tools/power_log.py collect --broker <broker IP>     # leave running for days; Ctrl-C to stop
+python tools/power_log.py collect --broker <broker IP> --once
+python tools/power_log.py analyze --capacity 350
+```
+
+* **Use the wand normally, on battery.** Records made on USB power are left out (the cell is charging). If `collect` isn't running, records wait on the wand (about two days' worth while it lies untouched) and arrive at its next wake.
+* **Deep sleep** comes from check-to-check intervals: an hour asleep each, far from any wake, so the gauge has settled. Leave the wand asleep overnight for a first figure.
+* **Awake states** come from fitting whole wake-and-sleep cycles. The gauge lags under load (it reads low while the wand is awake and recovers while it sleeps), so single wakes say little; a dozen or more cycles are needed, and the figures settle over days. Boot time is counted with the time on the table: both last about the same every wake, so the fit can't separate them.
+* **`--capacity`** converts %/h to mA. The fuel gauge reports percent, not mAh. Cheap 10440 cells sold as 600 mAh test at about 350 mAh, hence the default.

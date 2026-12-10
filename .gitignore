@@ -10,3 +10,6 @@ secure_boot_signing_key.pem
 
 # Python virtual environment (docs/setup_and_configuration.md)
 .venv/
+
+# Power log data collected by tools/power_log.py (docs/build_and_test.md)
+power_log.csv

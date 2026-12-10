@@ -31,6 +31,10 @@ int battery_fg_read_percent(void);
 // Reads cell voltage in volts (78.125 uV / LSB). Returns -1.0f on failure.
 float battery_fg_read_voltage(void);
 
+// Raw SOC (1/256 %, unclamped) and VCELL (78.125 uV / LSB) registers, for the
+// power log, which needs the full resolution. False on failure.
+bool battery_fg_read_raw(uint16_t *soc, uint16_t *vcell);
+
 // Charge (+) or discharge (-) rate in %/hour from the MAX17048 CRATE register,
 // for Home Assistant diagnostics (battery health, standby drain). NAN on failure.
 float battery_fg_read_charge_rate(void);

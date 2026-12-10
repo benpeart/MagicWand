@@ -21,6 +21,7 @@
 #include "ota_update.h"
 #include "usb_log.h"
 #include "boot_profile.h"
+#include "power_log.h"
 
 // =========================================================================
 // Firmware Build Mode: chooses only where each captured spell goes. Everything
@@ -98,6 +99,7 @@ extern "C" void app_main(void)
 {
     // Boot timing: why the chip woke and the first milestone (boot_profile.h).
     boot_profile_early();
+    power_log_init(); // Before battery_guard: a battery check is logged too
 
     // Logging only on USB power: decided before anything prints, so a wake on
     // battery writes nothing to a console nobody can read (usb_log.h).
@@ -127,6 +129,7 @@ extern "C" void app_main(void)
     // 1. Initialize hardware peripherals while Auto Light-Sleep is still disabled
     //    so reset delays and SPI/I2C handshakes on battery cannot glitch.
     battery_fg_init(); // Creates the shared OMGS3 I2C bus (MAX17048 + LP5813)
+    power_log_wake();  // Charge at wake (power_log.h)
     led_status_init();
     haptic_init();
     queues_init();

@@ -59,6 +59,10 @@ bool boot_profile_is_test_wake(void);
 // This boot should log nothing even on USB power (a "quiet" sleep test).
 bool boot_profile_quiet(void);
 
+// Why this boot happened: "motion", "battery_check", "sleep_test", "other_wake",
+// "power_on", "restart", "usb_reset" or "reset". Valid after boot_profile_early().
+const char *boot_profile_cause(void);
+
 // Once per boot, when the record is complete (armable and MQTT up) or 20 s after
 // app start, writes the JSON record into buf and returns true.
 bool boot_profile_take_report(char *buf, size_t len);

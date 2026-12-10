@@ -178,6 +178,21 @@ int battery_fg_read_percent(void)
     return pct;
 }
 
+bool battery_fg_read_raw(uint16_t *soc, uint16_t *vcell)
+{
+    if (!s_initialized)
+        battery_fg_init();
+    if (!s_fg_present || !s_fg_lock || !soc || !vcell)
+        return false;
+
+    xSemaphoreTake(s_fg_lock, portMAX_DELAY);
+    esp_err_t err = max17048_read_u16(MAX17048_REG_SOC, soc);
+    if (err == ESP_OK)
+        err = max17048_read_u16(MAX17048_REG_VCELL, vcell);
+    xSemaphoreGive(s_fg_lock);
+    return err == ESP_OK;
+}
+
 float battery_fg_read_voltage(void)
 {
     if (!s_initialized)

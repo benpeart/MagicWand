@@ -27,6 +27,7 @@
 #include "wand_stats.h"
 #include "wand_settings.h"
 #include "boot_profile.h"
+#include "power_log.h"
 
 // =========================================================================
 // Task & Timing Configuration
@@ -549,6 +550,7 @@ static void enter_deep_sleep(uint32_t test_timer_s = 0, bool quiet = false, bool
         esp_sleep_enable_timer_wakeup((uint64_t)test_timer_s * 1000000ULL); // replaces the battery-check timer
 
     boot_profile_before_sleep(test_timer_s, quiet);
+    power_log_sleep(test_timer_s ? PL_SLEEP_TEST : PL_SLEEP_MOTION);
     esp_deep_sleep_disable_rom_logging(); // Next wake only: the ROM's boot messages slow it
     esp_deep_sleep_start();
 }
@@ -595,6 +597,7 @@ static void enter_low_battery_shutdown(bool imu_running)
     gpio_deep_sleep_hold_en();
     battery_guard_arm(BATTERY_GUARD_SLEEP_SHUTDOWN);
     boot_profile_before_sleep(0, false);
+    power_log_sleep(PL_SLEEP_SHUTDOWN);
     esp_deep_sleep_disable_rom_logging(); // Next wake only: the ROM's boot messages slow it
     esp_deep_sleep_start();
 }
@@ -735,6 +738,13 @@ static void gesture_task(void *arg)
         }
 
         int64_t now = esp_timer_get_time();
+
+        // Power log: the time since the last report went to the state the wand was in.
+        power_log_account(last_stability == ImuStability::ON_TABLE ? PL_TABLE
+                          : state == GestureState::SETTLING        ? PL_HAND
+                          : (state == GestureState::ACTIVE || state == GestureState::COMPLETING) ? PL_CAST
+                                                                   : PL_ARMED,
+                          wifi_mgr_is_connected());
 
         // Calibration starts only once the wand is armed in the hand (IDLE, not on
         // the table), so a request made while it lies on the table waits for the user.

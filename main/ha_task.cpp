@@ -3,6 +3,7 @@
 #include "battery_fg.h"
 #include "battery_state.h"
 #include "boot_profile.h"
+#include "power_log.h"
 #include "led_status.h"
 #include "haptic.h"
 #include "queues.h"
@@ -60,6 +61,7 @@ static char s_topic_status[TOPIC_MAX];
 static char s_topic_diag[TOPIC_MAX];
 static char s_topic_cmd[TOPIC_MAX];
 static char s_topic_boot_profile[TOPIC_MAX];
+static char s_topic_power[TOPIC_MAX];
 
 // Command payloads (Home Assistant button entities publish these to wand/<id>/cmd)
 #define CMD_CALIBRATE            "calibrate"
@@ -121,6 +123,7 @@ static void build_identity(void)
     snprintf(s_topic_diag, sizeof(s_topic_diag), "wand/%s/diag", cfg->device_id);
     snprintf(s_topic_cmd, sizeof(s_topic_cmd), "wand/%s/cmd", cfg->device_id);
     snprintf(s_topic_boot_profile, sizeof(s_topic_boot_profile), "wand/%s/boot_profile", cfg->device_id);
+    snprintf(s_topic_power, sizeof(s_topic_power), "wand/%s/power", cfg->device_id);
     // device_name passed sr_valid_text (no quotes/backslashes), so it is JSON-safe.
     // sw_version is the running firmware (version.txt), so HA shows updates.
     snprintf(s_device_block, sizeof(s_device_block),
@@ -759,6 +762,15 @@ static void ha_task(void *arg)
             static char boot_report[640];
             if (boot_profile_take_report(boot_report, sizeof(boot_report)))
                 esp_mqtt_client_publish(s_mqtt_client, s_topic_boot_profile, boot_report, 0, 1, true);
+
+            // Power log (power_log.h): new records come at boot, so about once per wake.
+            static char power_report[4096];
+            if (power_log_changed())
+            {
+                const size_t n = power_log_json(power_report, sizeof(power_report));
+                if (n)
+                    esp_mqtt_client_publish(s_mqtt_client, s_topic_power, power_report, (int)n, 1, true);
+            }
 
             bool period_due = (now - last_status_tick) >= period;
             bool diag_due = (bits & DIAG_DIRTY_BIT) &&
