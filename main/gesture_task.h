@@ -24,7 +24,8 @@ extern "C" {
  *        - Aiming-cone filter: ignores motion when wand pitch is outside
  *          [-45 deg, +65 deg] from horizontal.
  *   3. Segments active spells using combined accel+gyro energy hysteresis
- *      (MIN_GESTURE_MS = 200 ms, stillness stop = 280 ms, zero-lag completion).
+ *      (MIN_GESTURE_MS = 200 ms, zero-lag completion). The same 250 ms of
+ *      stillness that arms the wand ends a spell and arms the next one.
  *   4. Normalizes each capture into a 64-sample, 4-channel (x_norm, z_norm,
  *      dx, dz) arc-length resampled GestureWindow and passes its pointer
  *      zero-copy via g_fusion_queue.

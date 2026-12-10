@@ -48,11 +48,12 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 #define SMOOTH_ALPHA            0.25f
 
 // Segmentation & software-only arming parameters
-#define SETTLE_STILL_MS         250   // Handheld pause after pickup before arming IDLE
-#define STILLNESS_END_MS        280   // Stillness duration that ends an active spell
+// "Still" (energy below MOVING_STOP_THRESH for STILL_MS) means the same
+// everywhere: it arms the wand after a pickup, and it ends a spell, which
+// arms it for the next one. Back-to-back spells need just that one pause.
+#define STILL_MS                250
 #define MIN_GESTURE_MS          200   // Allows crisp Lumos / Nox / Expelliarmus flicks
 #define MAX_GESTURE_MS          GESTURE_MS
-#define COOLDOWN_STILL_MS       200
 
 // Aiming-cone pitch gate (degrees relative to horizontal world plane)
 #define AIM_PITCH_MIN_DEG      (-45.0f)
@@ -662,7 +663,7 @@ enum class GestureState
     IDLE,       // Armed and ready for spell motion
     ACTIVE,     // Motion detected inside aiming cone; collecting samples
     COMPLETING, // Max duration hit while still moving; collecting brief tail
-    COOLDOWN    // Waiting for brief stillness after emission before re-arming
+    COOLDOWN    // A spell cut off mid-motion (length limit): waiting for a still pause to re-arm
 };
 
 static void gesture_task(void *arg)
@@ -841,7 +842,7 @@ static void gesture_task(void *arg)
                 armable_still_start_ts = 0;
             else if (armable_still_start_ts == 0)
                 armable_still_start_ts = now;
-            else if ((now - armable_still_start_ts) >= (int64_t)SETTLE_STILL_MS * 1000LL &&
+            else if ((now - armable_still_start_ts) >= (int64_t)STILL_MS * 1000LL &&
                      ring_count >= PRE_TRIGGER_SAMPLES)
             {
                 boot_profile_mark(BP_ARMABLE);
@@ -861,7 +862,7 @@ static void gesture_task(void *arg)
             {
                 if (settle_still_start_ts == 0)
                     settle_still_start_ts = now;
-                else if ((now - settle_still_start_ts) >= (int64_t)SETTLE_STILL_MS * 1000LL &&
+                else if ((now - settle_still_start_ts) >= (int64_t)STILL_MS * 1000LL &&
                          ring_count >= PRE_TRIGGER_SAMPLES)
                 {
                     boot_profile_mark(BP_ARMED);
@@ -924,7 +925,7 @@ static void gesture_task(void *arg)
 
             const bool stillness_exceeded =
                 (stillness_start_ts != 0) &&
-                ((now - stillness_start_ts) >= (int64_t)STILLNESS_END_MS * 1000LL);
+                ((now - stillness_start_ts) >= (int64_t)STILL_MS * 1000LL);
 
             const uint32_t elapsed_ms = (uint32_t)((now - gesture_start_ts) / 1000LL);
             const bool time_exceeded = (elapsed_ms >= MAX_GESTURE_MS);
@@ -948,10 +949,10 @@ static void gesture_task(void *arg)
                 }
                 else if (stillness_exceeded)
                 {
+                    // The pause that ended this spell also arms the next one.
                     process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
                     wifi_mgr_set_app_busy(false);
-                    state = GestureState::COOLDOWN;
-                    cooldown_still_start_ts = now;
+                    state = GestureState::IDLE;
                     led_status_set(WAND_LED_ARMED);
                 }
                 else
@@ -987,7 +988,7 @@ static void gesture_task(void *arg)
             {
                 if (cooldown_still_start_ts == 0)
                     cooldown_still_start_ts = now;
-                else if ((now - cooldown_still_start_ts) >= (int64_t)COOLDOWN_STILL_MS * 1000LL)
+                else if ((now - cooldown_still_start_ts) >= (int64_t)STILL_MS * 1000LL)
                 {
                     ESP_LOGD(TAG, "COOLDOWN -> IDLE");
                     state = GestureState::IDLE;
