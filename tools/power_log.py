@@ -11,8 +11,11 @@ boot publishes the last 48 records to wand/<id>/power (retained).
             untouched) and arrive at its next wake.
   analyze   Works out the drain from the CSV, in %/h and in mA:
             - deep sleep, from the hour-long gaps between battery checks;
+            - awake, from whole wake-and-sleep cycles, with wakes that streamed
+              readings (data collection) kept apart from normal ones;
             - each awake state (on table, in hand, armed, casting), by fitting
-              whole wake-and-sleep cycles (needs a dozen or more cycles).
+              normal cycles (needs 20 or more).
+            A figure there isn't enough data for shows NA, with what's missing.
 
 The fuel gauge reports percent, not mAh, so mA = %/h / 100 * --capacity. The
 Demon Fire 10440 is sold as 600 mAh, but cheap "600 mAh" 10440s test at about
@@ -37,7 +40,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from boot_timing import Mqtt  # noqa: E402  (minimal MQTT client)
 
 FIELDS = ["epoch", "seq", "kind", "t_s", "wall", "vbus", "soc_pct", "mv", "awake_ms", "detail",
-          "table_ms", "hand_ms", "armed_ms", "cast_ms", "wifi_ms"]
+          "table_ms", "hand_ms", "armed_ms", "cast_ms", "wifi_ms", "stream_ms"]
 STATES = ["table", "hand", "armed", "cast"]
 
 
@@ -78,12 +81,39 @@ def parse_events(msg):
             row["awake_ms"], row["detail"] = ev[6], "shutdown" if ev[7] else "motion"
         elif kind == "S":
             row["awake_ms"], row["detail"] = ev[6], ev[7]
-            row.update(zip(["table_ms", "hand_ms", "armed_ms", "cast_ms", "wifi_ms"], ev[8:13]))
+            # stream_ms: firmware from Dec 2026 on; older records leave it empty (unknown)
+            row.update(zip(["table_ms", "hand_ms", "armed_ms", "cast_ms", "wifi_ms", "stream_ms"], ev[8:14]))
         rows.append(row)
     return rows
 
 
+def upgrade_csv(path):
+    """Rewrites a CSV made by an older version of this tool with today's columns
+    (new ones empty), keeping every record. The old file is kept as <path>.bak."""
+    if not os.path.exists(path):
+        return
+    with open(path, newline="") as f:
+        header = next(csv.reader(f), [])
+    if header == FIELDS:
+        return
+    rows = load_csv(path)
+    unknown = [h for h in header if h not in FIELDS]
+    if unknown:
+        sys.exit(f"{path} has columns this version doesn't know ({', '.join(unknown)}): not touching it.")
+    tmp = path + ".tmp"
+    with open(tmp, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=FIELDS, restval="")
+        w.writeheader()
+        w.writerows(rows)
+    if len(load_csv(tmp)) != len(rows):
+        sys.exit(f"Upgrading {path} lost records: left it as it was ({tmp} has the attempt).")
+    os.replace(path, path + ".bak")
+    os.replace(tmp, path)
+    print(f"Upgraded {path} to the new columns ({len(rows)} records kept; the old file is {path}.bak)")
+
+
 def collect(args):
+    upgrade_csv(args.csv)
     rows = load_csv(args.csv)
     seen = {(r["epoch"], int(r["seq"])) for r in rows}
     # Wall clock = RTC time + offset, per epoch; known only from a live message
@@ -100,13 +130,35 @@ def collect(args):
         writer.writeheader()
 
     topic = f"wand/{args.device_id}/power"
-    m = RetainMqtt(args.broker, client_id=f"power-log-{int(time.time())}")
-    m.subscribe(topic)
+
+    def connect():
+        m = RetainMqtt(args.broker, client_id=f"power-log-{int(time.time())}")
+        m.subscribe(topic)
+        return m
+
+    m = connect()
     print(f"Collecting {topic} into {args.csv} ({len(seen)} records so far). Ctrl-C to stop.", flush=True)
     last_live = {}
     try:
         while True:
-            t, payload = m.next_message(5 if args.once else 3600)
+            try:
+                t, payload = m.next_message(5 if args.once else 3600)
+            except (OSError, RuntimeError) as e:
+                if args.once:
+                    raise
+                # Broker restarted or the network dropped: keep trying. Each message holds
+                # the wand's last 48 records and the broker keeps the latest (retained), so
+                # nothing is lost unless the wand writes more than 48 in the meantime.
+                print(f"{datetime.now():%Y-%m-%d %H:%M:%S}  lost the broker ({e}); reconnecting", flush=True)
+                while True:
+                    time.sleep(30)
+                    try:
+                        m = connect()
+                        break
+                    except (OSError, RuntimeError):
+                        pass
+                print(f"{datetime.now():%Y-%m-%d %H:%M:%S}  reconnected", flush=True)
+                continue
             if t is None:
                 if args.once:
                     print("No record on the broker yet.")
@@ -170,53 +222,26 @@ def intervals(rows):
             yield a, b, drop, hours, drop >= -0.5  # a bigger rise: charged in between
 
 
-def analyze(args):
-    rows = load_csv(args.csv)
-    if not rows:
-        sys.exit(f"No records in {args.csv}: run 'collect' first.")
-    cap = args.capacity
+# Below these an estimate is shown as NA: the gauge's lag (it reads low under
+# load and recovers in sleep) and resolution swamp anything smaller.
+MIN_CYCLES = 5        # wake-and-sleep cycles behind an awake figure
+MIN_DROP_PCT = 1.0    # charge used while awake behind an awake figure
+MIN_SLEEP_H = 3.0     # hours of check-to-check deep sleep behind the sleep figure
+MIN_T = 3.0           # a per-state figure must be at least this many times its +/- error
 
-    def ma(rate):
-        return rate / 100 * cap
 
-    all_pairs = list(intervals(rows))
-    pairs = [p[:4] for p in all_pairs if p[4]]
-    span_h = sum(h for *_, h in pairs)
-    print(f"{len(rows)} records, {len(pairs)} usable intervals on battery covering {span_h:.1f} h "
-          f"(capacity {cap:.0f} mAh)\n")
-
-    # Deep sleep: battery check to battery check (an hour asleep, far from any
-    # wake, so the gauge has settled). Low-battery shutdown is kept apart.
-    for label, kinds in (("Deep sleep (wake-on-motion)", "motion"), ("Low-battery shutdown", "shutdown")):
-        sel = [(d, h) for a, b, d, h in pairs if a["kind"] == "C" and b["kind"] == "C"
-               and a["detail"] == kinds and b["detail"] == kinds]
-        if not sel:
-            if kinds == "motion":
-                print(f"{label}: no check-to-check intervals yet (leave the wand asleep a few hours)")
-            continue
-        d, h = sum(x for x, _ in sel), sum(y for _, y in sel)
-        rate = d / h if h else 0
-        print(f"{label}: {rate:.3f} %/h = {ma(rate):.2f} mA  "
-              f"(drop {d:.2f} % over {h:.1f} h, {len(sel)} intervals)")
-        if kinds == "motion" and rate > 0:
-            print(f"  standby from full: {100 / rate / 24:.0f} days (to empty at this rate alone)")
-
-    checks = [r for r in rows if r["kind"] == "C" and r["awake_ms"]]
-    if checks:
-        avg = sum(float(r["awake_ms"]) for r in checks) / len(checks)
-        print(f"Battery-check wakes: {len(checks)}, awake {avg:.0f} ms each on average")
-
-    # Awake: whole cycles from a wake to the next wake, so the gauge's lag
-    # under load (it reads low while awake and recovers asleep) cancels out.
-    cycles = []
-    cur = None
+def cycles_of(all_pairs):
+    """Whole cycles from a wake to the next wake, so the gauge's lag under load
+    cancels out. Each: hours asleep and awake by state, % dropped, and hours
+    streaming (None when the records predate streaming time)."""
+    cycles, cur = [], None
     for a, b, d, h, ok in all_pairs:
         if a["kind"] == "W":
-            cur = {"drop": 0.0, "sleep": 0.0, "other": 0.0, "awake": 0.0, **dict.fromkeys(STATES, 0.0),
-                   "complete": False}
+            cur = {"drop": 0.0, "sleep": 0.0, "other": 0.0, "awake": 0.0, "stream": 0.0,
+                   **dict.fromkeys(STATES, 0.0)}
         if cur is None:
             continue
-        if not ok:  # part of the cycle unknown: drop the whole cycle
+        if not ok:  # part of the cycle unknown (USB power, charging, a gap): drop it all
             cur = None
             continue
         cur["drop"] += d
@@ -227,50 +252,136 @@ def analyze(args):
                 cur[s] += parts[s]
             cur["other"] += max(0.0, awake - sum(parts.values()))
             cur["awake"] += awake
+            if b.get("stream_ms", "") == "" or cur["stream"] is None:
+                cur["stream"] = None
+            else:
+                cur["stream"] += float(b["stream_ms"]) / 3.6e6
         elif a["kind"] in ("S", "C") and b["kind"] in ("C", "W"):
             cur["sleep"] += h
         else:  # a restart without sleeping: awake, unknown state
             cur["other"] += h
             cur["awake"] += h
         if b["kind"] == "W":
-            cur["complete"] = True
             cycles.append(cur)
             cur = None
+    return [c for c in cycles if c["awake"] > 0]
 
-    cycles = [c for c in cycles if c["complete"] and c["awake"] > 0]
-    if not cycles:
-        print("\nAwake: no complete wake-and-sleep cycles on battery yet.")
+
+def analyze(args):
+    rows = load_csv(args.csv)
+    if not rows:
+        sys.exit(f"No records in {args.csv}: run 'collect' first.")
+    cap = args.capacity
+
+    def ma(rate):
+        return rate / 100 * cap
+
+    def line(label, rate=None, err=None, na=None):
+        if na:
+            print(f"  {label:<26} NA   {na}")
+        elif err is None:
+            print(f"  {label:<26} {rate:6.2f} %/h = {ma(rate):6.1f} mA")
+        else:
+            print(f"  {label:<26} {rate:6.2f} %/h = {ma(rate):6.1f} mA  (+/- {ma(err):.1f} mA)")
+
+    all_pairs = list(intervals(rows))
+    pairs = [p[:4] for p in all_pairs if p[4]]
+    span_h = sum(h for *_, h in pairs)
+    print(f"{len(rows)} records, {len(pairs)} usable intervals on battery covering {span_h:.1f} h "
+          f"(capacity {cap:.0f} mAh)")
+    print(f"NA: not enough data for a meaningful figure yet (the line says what's missing).\n")
+
+    # Deep sleep: battery check to battery check (an hour asleep, far from any
+    # wake, so the gauge has settled). Low-battery shutdown is kept apart.
+    print("Asleep:")
+    sleep_rate = None
+    for label, kind in (("deep sleep (wake-on-motion)", "motion"), ("low-battery shutdown", "shutdown")):
+        sel = [(d, h) for a, b, d, h in pairs if a["kind"] == "C" and b["kind"] == "C"
+               and a["detail"] == kind and b["detail"] == kind]
+        d, h = sum(x for x, _ in sel), sum(y for _, y in sel)
+        if kind == "shutdown" and not sel:
+            continue
+        if h < MIN_SLEEP_H:
+            line(label, na=f"only {h:.1f} h of hourly checks; needs {MIN_SLEEP_H:.0f} h "
+                           "(leave the wand asleep, on battery, for a few hours)")
+        elif d <= 0:
+            line(label, na=f"no measurable drop over {h:.1f} h yet")
+        else:
+            line(label, d / h)
+            if kind == "motion":
+                sleep_rate = d / h
+                print(f"  {'':<26} {len(sel)} hours; from full: {100 / sleep_rate / 24:.0f} days "
+                      "(to empty at this rate alone)")
+    checks = [r for r in rows if r["kind"] == "C" and r["awake_ms"]]
+    if checks:
+        avg = sum(float(r["awake_ms"]) for r in checks) / len(checks)
+        print(f"  battery-check wakes: {len(checks)}, awake {avg:.0f} ms each on average")
+
+    cycles = cycles_of(all_pairs)
+    groups = [
+        ("not streaming", [c for c in cycles if c["stream"] == 0]),
+        ("streaming (collection)", [c for c in cycles if c["stream"]]),
+        ("streaming not recorded", [c for c in cycles if c["stream"] is None]),
+    ]
+    print(f"\nAwake ({len(cycles)} wake-and-sleep cycles on battery; the sleep in each is taken off "
+          "at the deep-sleep rate):")
+    if sleep_rate is None:
+        print("  NA: needs the deep-sleep figure first.")
         return
-    awake_h = sum(c["awake"] for c in cycles)
-    print(f"\nAwake: {len(cycles)} wake-and-sleep cycles, {awake_h * 60:.1f} min awake in all:")
-    for s in STATES + ["other"]:
-        print(f"  {s:6s} {sum(c[s] for c in cycles) * 60:7.1f} min")
+    for label, cs in groups:
+        if not cs:
+            if label != "streaming not recorded":
+                line(label, na="no cycles yet")
+            continue
+        awake_h = sum(c["awake"] for c in cs)
+        used = sum(c["drop"] - sleep_rate * c["sleep"] for c in cs)
+        what = f"({len(cs)} cycles, {awake_h * 60:.0f} min awake, {used:.2f} % used)"
+        if len(cs) < MIN_CYCLES:
+            line(label, na=f"only {len(cs)} cycles; needs {MIN_CYCLES}")
+        elif used <= 0:
+            line(label, na="came out negative: the gauge's noise is still larger than the drain")
+        elif used < MIN_DROP_PCT:
+            line(label, na=f"only {used:.2f} % of charge used awake; needs {MIN_DROP_PCT:.0f} % "
+                           "for the gauge to measure it")
+        else:
+            line(label, used / awake_h)
+            print(f"  {'':<26} {what}")
+    if groups[2][1]:
+        print("  (\"Streaming not recorded\": firmware older than Dec 2026, which may include collection"
+              " sessions.)")
 
+    # Per state, only from cycles known not to stream: streaming keeps Wi-Fi busy
+    # in whichever state the wand is in, which would be blamed on that state.
+    # Boot and sleep entry ("other") come with every wake, like the ~45 s on the
+    # table before sleep, so they are counted as table.
+    cs = groups[0][1]
+    print("\nAwake, per state (cycles without streaming only):")
+    need = MIN_CYCLES * len(STATES)
+    if len(cs) < need:
+        for s in STATES:
+            line(s, na=f"needs {need} cycles without streaming; has {len(cs)}" if s == STATES[0] else "(same)")
+        return
     try:
         import numpy as np
     except ImportError:
-        print("Install numpy for the per-state fit (pip install numpy).")
+        print("  Install numpy for the per-state figures (pip install numpy).")
         return
-    # Boot and sleep entry ("other") last about the same every wake, as does the
-    # 45 s on the table before sleep, so the fit can't tell them apart: both are
-    # awake and idle, and are fitted together as "table".
-    cols = ["sleep"] + STATES
-    A = np.array([[c[k] + (c["other"] if k == "table" else 0) for k in cols] for c in cycles])
-    y = np.array([c["drop"] for c in cycles])
-    used = [i for i, k in enumerate(cols) if A[:, i].sum() > 0]
-    A, cols = A[:, used], [cols[i] for i in used]
-    if len(cycles) < 2 * len(cols):
-        print(f"Per-state fit needs at least {2 * len(cols)} cycles (have {len(cycles)}).")
-        return
+    A = np.array([[c[s] + (c["other"] if s == "table" else 0) for s in STATES] for c in cs])
+    y = np.array([c["drop"] - sleep_rate * c["sleep"] for c in cs])
     rates, *_ = np.linalg.lstsq(A, y, rcond=None)
-    resid = y - A @ rates
-    print(f"\nPer-state fit over {len(cycles)} cycles (rms error {np.sqrt(np.mean(resid ** 2)):.3f} % per cycle):")
-    for k, r in zip(cols, rates):
-        print(f"  {k:6s} {r:8.3f} %/h = {ma(r):7.2f} mA")
-    total_awake_rate = (y.sum() - rates[cols.index("sleep")] * A[:, cols.index("sleep")].sum()) / awake_h \
-        if "sleep" in cols else y.sum() / awake_h
-    print(f"  awake, all states together: {total_awake_rate:.2f} %/h = {ma(total_awake_rate):.1f} mA")
-    print("A negative or wild figure means too little data for that state yet.")
+    dof = max(1, len(cs) - len(STATES))
+    s2 = float(((y - A @ rates) ** 2).sum()) / dof
+    errs = np.sqrt(np.clip(np.diag(s2 * np.linalg.pinv(A.T @ A)), 0, None))
+    for s, r, e, t in zip(STATES, rates, errs, A.sum(axis=0)):
+        if t * 60 < 1:
+            line(s, na=f"less than a minute in this state ({t * 3600:.0f} s)")
+        elif r <= 0:
+            line(s, na="came out negative: too little variety in how long cycles spend in each state")
+        elif r < MIN_T * e:
+            line(s, na=f"too uncertain ({ma(r):.0f} +/- {ma(e):.0f} mA): needs more cycles that differ in "
+                       f"time spent {s}")
+        else:
+            line(s, r, e)
 
 
 def main():

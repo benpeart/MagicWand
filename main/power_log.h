@@ -7,8 +7,8 @@
 // What: records the charge (MAX17048 SOC at its full 1/256 % resolution) and
 // cell voltage at every wake, every deep sleep and every hourly battery check
 // that goes straight back to sleep. Each sleep record also says how the awake
-// time was spent (on the table, in hand, armed, casting, Wi-Fi connected). The
-// last POWER_LOG_CAPACITY records sit in RTC memory, so they survive deep
+// time was spent (on the table, in hand, armed, casting, Wi-Fi connected,
+// streaming readings). The last POWER_LOG_CAPACITY records sit in RTC memory, so they survive deep
 // sleep and restarts (not power loss), and each boot sends them all to
 // wand/<id>/power (retained). tools/power_log.py collects them into a CSV and
 // works out the drain in %/h and mA for deep sleep and each awake state.
@@ -57,8 +57,10 @@ void power_log_wake(void);
 void power_log_check(bool shutdown);
 
 // gesture_task, on every IMU report: adds the time since the last call to
-// "state", and to the Wi-Fi total if connected.
-void power_log_account(power_log_state_t state, bool wifi_connected);
+// "state", to the Wi-Fi total if connected, and to the streaming total while
+// readings are streamed to the PC or the data-collection server (raw_stream.h).
+// Streaming keeps Wi-Fi busy, so tools/power_log.py keeps those wakes apart.
+void power_log_account(power_log_state_t state, bool wifi_connected, bool streaming);
 
 // Immediately before esp_deep_sleep_start(): records the sleep and how the
 // awake time was spent.

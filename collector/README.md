@@ -72,8 +72,9 @@ Save; the wand restarts. From then on, whenever the wand is awake it connects to
 
 * **Update:** `.\tools\deploy_collector.ps1 -Restart` from the dev PC (sessions in progress are ended and saved). `~/docker/update.sh magicwand` also rebuilds and restarts it.
 * **Get the data:** *Download all data (zip)* on the admin page, or copy it from the server: `rsync -av ben@MediaCenter:docker/magicwand/data/sessions/ data/sessions/`.
-* **Back up** `~/docker/magicwand/data`. It is the only copy of every recording.
+* **Back up** `~/docker/magicwand/data`. It is the only copy of every recording and of the power log.
 * **Logs:** `docker logs magicwand` shows connections, sign-ins and sessions.
+* **Power log:** a second container, `magicwand-power-log`, collects the wand's battery records from the MQTT broker on the same machine into `data/power_log.csv`, around the clock ([tools/power_log.md](../tools/power_log.md)). It runs `tools/power_log.py` from the same image (the deploy script copies it in). `docker logs magicwand-power-log` shows each batch. Settings, all optional, in `.env`: `POWER_LOG_BROKER` (default: this machine), `POWER_LOG_DEVICE` (default `magic_wand_001`) and `POWER_LOG_TZ` (default `America/New_York`, the time zone for the CSV's wall times).
 
 ## 5. Other Proxies
 

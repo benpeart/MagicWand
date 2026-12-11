@@ -799,7 +799,7 @@ static void gesture_task(void *arg)
                           : state == GestureState::SETTLING        ? PL_HAND
                           : (state == GestureState::ACTIVE || state == GestureState::COMPLETING) ? PL_CAST
                                                                    : PL_ARMED,
-                          wifi_mgr_is_connected());
+                          wifi_mgr_is_connected(), raw_stream_active());
 
         // Calibration starts only once the wand is armed in the hand (IDLE, not on
         // the table), so a request made while it lies on the table waits for the user.

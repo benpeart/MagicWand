@@ -31,6 +31,10 @@ try {
                       'README.md', 'auth.py', 'hub.py', 'server.py', 'store.py', 'static') {
         Copy-Item -Recurse (Join-Path $src $item) $stage
     }
+    # The power-log service (docker-compose.yml) runs these from the same image
+    foreach ($tool in 'power_log.py', 'boot_timing.py') {
+        Copy-Item (Join-Path $PSScriptRoot $tool) $stage
+    }
     Set-Content -Path (Join-Path $stage 'VERSION') -Value $version -NoNewline
     tar -cf $archive -C $stage .
     if ($LASTEXITCODE) { throw 'tar failed' }

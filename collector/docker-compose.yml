@@ -14,3 +14,23 @@ services:
       - "${COLLECTOR_HOST_PORT:-8765}:8080"
     volumes:
       - ./data:/data
+
+  # Collects the wand's power log (tools/power_log.py, copied in by
+  # tools/deploy_collector.ps1) from the MQTT broker into data/power_log.csv,
+  # around the clock. Analyze it on a PC: python tools/power_log.py analyze
+  power-log:
+    image: magicwand-collector
+    pull_policy: never             # The image built for the collector above
+    depends_on: [collector]
+    container_name: magicwand-power-log
+    restart: unless-stopped
+    environment:
+      TZ: ${POWER_LOG_TZ:-America/New_York}   # Wall times in the CSV are local time
+    command: ["python", "power_log.py", "collect", "--broker", "${POWER_LOG_BROKER:-host.docker.internal}",
+              "--device-id", "${POWER_LOG_DEVICE:-magic_wand_001}", "--csv", "/data/power_log.csv"]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"   # The broker on this machine
+    healthcheck:
+      disable: true                # The image's check is for the web server
+    volumes:
+      - ./data:/data

@@ -781,7 +781,8 @@ static void ha_task(void *arg)
                 esp_mqtt_client_publish(s_mqtt_client, s_topic_boot_profile, boot_report, 0, 1, true);
 
             // Power log (power_log.h): new records come at boot, so about once per wake.
-            static char power_report[4096];
+            // Typically ~2.5 KB; at most ~4 KB (24 sleep records, every number at full length).
+            static char power_report[5120];
             if (power_log_changed())
             {
                 const size_t n = power_log_json(power_report, sizeof(power_report));
