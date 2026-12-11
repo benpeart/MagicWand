@@ -1,0 +1,5 @@
+# Commits that only changed formatting, skipped by "git blame" (GitHub reads
+# this file itself; locally: git config blame.ignoreRevsFile .git-blame-ignore-revs).
+
+# Store every text file with LF line endings
+6ba9f8e8cfde7854b8513c7ecfd3cb701a2baffc
