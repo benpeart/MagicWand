@@ -33,6 +33,16 @@ dependencies:
       registry_url: https://components.espressif.com/
       type: service
     version: 1.4.4
+  espressif/esp_websocket_client:
+    component_hash: dc00233af846f3a744ada283a300e0d586040aadc3ee67361645ecdce4523672
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.0'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.8.0
   idf:
     source:
       type: idf
@@ -40,6 +50,7 @@ dependencies:
 direct_dependencies:
 - esp-bno08x-sh2
 - espressif/esp-tflite-micro
-manifest_hash: 05613cf831c75c63d9dfcfe36fbb68562caec6baf7c071737c241d2e80e0859d
+- espressif/esp_websocket_client
+manifest_hash: 93dfe68413d31e290d99beba3837348d41d9a7ee5734af55627ded380b8e2989
 target: esp32s3
 version: 2.0.0

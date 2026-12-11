@@ -1,18 +1,25 @@
 #define LOG_LOCAL_LEVEL ESP_LOG_INFO
 
 #include "wifi_capture_task.h"
+#include "collector_link.h"
 #include "wifi_mgr.h"
 #include "wand_settings.h"
 #include "led_status.h"
 #include "queues.h"
 #include "data_types.h"
+#include "gesture_task.h"
+#include "wand_stats.h"
+#include "bno08x_sh2.h"
+#include "esp_app_desc.h"
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lwip/sockets.h"
 #include "lwip/netdb.h"
 #include <fcntl.h>
+#include <stdarg.h>
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
@@ -28,11 +35,11 @@ static const char *TAG = "wifi_capture_task";
 // The capture server is on the local network: it answers within milliseconds.
 #define CONNECT_TIMEOUT_MS    2000
 
-// Entire 64-row 4-channel CSV + metadata header fits easily in ~3.5 KB
+// A capture is ~50 KB of JSON (mostly raw readings), streamed through this buffer.
 #define TX_BUF_SIZE           4096
 static char s_tx_buf[TX_BUF_SIZE];
 
-static int connect_to_server(const char *host, uint16_t port)
+int capture_connect(const char *host, uint16_t port)
 {
     ESP_LOGI(TAG, "Connecting to capture server %s:%u", host, (unsigned)port);
 
@@ -116,6 +123,102 @@ static bool send_all(int sock, const char *data, size_t len)
     return true;
 }
 
+// With the data-collection server, a capture goes as one WebSocket message,
+// so it is assembled here first (PSRAM; a capture is ~50-60 KB).
+#define MSG_BUF_SIZE (96 * 1024)
+static char *s_msg_buf;
+
+// Streams JSON through s_tx_buf into the socket (sock >= 0) or into
+// s_msg_buf (sock < 0), a buffer at a time.
+typedef struct
+{
+    int sock;
+    size_t off;
+    bool ok;
+    size_t msg_len;
+} JsonOut;
+
+static void out_flush(JsonOut *o)
+{
+    if (o->ok && o->off)
+    {
+        if (o->sock >= 0)
+        {
+            o->ok = send_all(o->sock, s_tx_buf, o->off);
+        }
+        else if (o->msg_len + o->off <= MSG_BUF_SIZE)
+        {
+            memcpy(s_msg_buf + o->msg_len, s_tx_buf, o->off);
+            o->msg_len += o->off;
+        }
+        else
+        {
+            ESP_LOGE(TAG, "Capture larger than %u bytes", (unsigned)MSG_BUF_SIZE);
+            o->ok = false;
+        }
+    }
+    o->off = 0;
+}
+
+static void out_printf(JsonOut *o, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void out_printf(JsonOut *o, const char *fmt, ...)
+{
+    if (!o->ok)
+        return;
+    for (int attempt = 0; attempt < 2; attempt++)
+    {
+        va_list ap;
+        va_start(ap, fmt);
+        const int n = vsnprintf(s_tx_buf + o->off, TX_BUF_SIZE - o->off, fmt, ap);
+        va_end(ap);
+        if (n >= 0 && (size_t)n < TX_BUF_SIZE - o->off)
+        {
+            o->off += (size_t)n;
+            if (o->off > TX_BUF_SIZE - 512)
+                out_flush(o);
+            return;
+        }
+        out_flush(o); // Didn't fit: send what's buffered and try again on an empty buffer
+    }
+    ESP_LOGE(TAG, "Capture JSON field too long");
+    o->ok = false;
+}
+
+// The BNO08x's part number and firmware version, read once.
+static char s_imu_ids[96];
+
+const char *wand_imu_ids_json(void)
+{
+    if (s_imu_ids[0])
+        return s_imu_ids;
+    sh2_ProductIds_t ids = {};
+    if (bno08x_get_product_ids(&ids) == ESP_OK && ids.numEntries > 0)
+    {
+        const sh2_ProductId_t *e = &ids.entry[0];
+        snprintf(s_imu_ids, sizeof(s_imu_ids),
+                 "{\"part\":%lu,\"version\":\"%u.%u.%u\",\"build\":%lu}",
+                 (unsigned long)e->swPartNumber, (unsigned)e->swVersionMajor, (unsigned)e->swVersionMinor,
+                 (unsigned)e->swVersionPatch, (unsigned long)e->swBuildNumber);
+    }
+    return s_imu_ids;
+}
+
+static const char *status_str(uint8_t status)
+{
+    switch (status)
+    {
+    case CAPTURE_OK: return "ok";
+    case CAPTURE_TOO_SHORT: return "too_short";
+    case CAPTURE_ARC_TOO_SMALL: return "arc_too_small";
+    default: return "unknown";
+    }
+}
+
+// One capture as a JSON document (format 2; data/wifi_capture_gestures.py):
+// firmware and IMU identity, the settings that shaped it, the wand's result
+// and normalized spell, and the raw readings it came from. Sent to the
+// data-collection server when it is set (collector_link.h), otherwise to the
+// capture server on the local network.
 static bool transmit_window(const GestureWindow *win, const char *host, uint16_t port)
 {
     if (!wifi_mgr_is_connected())
@@ -123,35 +226,88 @@ static bool transmit_window(const GestureWindow *win, const char *host, uint16_t
         ESP_LOGW(TAG, "Wi-Fi not connected; dropping capture window");
         return false;
     }
+    wand_imu_ids_json();
 
-    int off = snprintf(s_tx_buf, TX_BUF_SIZE,
-                       "# duration_ms=%" PRIu32 ",total_arc_rad=%.4f,rms_scale_rad=%.4f\n"
-                       "idx,x_norm,z_norm,dx,dz\n",
-                       win->duration_ms, win->total_arc_rad, win->rms_scale_rad);
-    if (off < 0 || off >= TX_BUF_SIZE)
-        return false;
-
-    for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+    const bool to_collector = collector_link_enabled();
+    int sock = -1;
+    if (to_collector)
     {
-        const GestureSample &g = win->samples[i];
-        int n = snprintf(s_tx_buf + off, TX_BUF_SIZE - off,
-                         "%d,%.5f,%.5f,%.5f,%.5f\n",
-                         i, g.x_norm, g.z_norm, g.dx, g.dz);
-        if (n < 0 || (off + n) >= TX_BUF_SIZE)
+        if (!collector_link_connected())
         {
-            ESP_LOGE(TAG, "TX buffer overflow formatting sample %d", i);
+            ESP_LOGW(TAG, "Data-collection server not connected; dropping capture window");
             return false;
         }
-        off += n;
+        if (!s_msg_buf)
+            s_msg_buf = (char *)heap_caps_malloc(MSG_BUF_SIZE, MALLOC_CAP_SPIRAM);
+        if (!s_msg_buf)
+        {
+            ESP_LOGE(TAG, "No memory for the capture");
+            return false;
+        }
+    }
+    else
+    {
+        sock = capture_connect(host, port);
+        if (sock < 0)
+            return false;
+    }
+    JsonOut o = {sock, 0, true, 0};
+
+    const esp_app_desc_t *app = esp_app_get_description();
+    char elf_sha[17];
+    esp_app_get_elf_sha256(elf_sha, sizeof(elf_sha));
+    wand_stats_t stats;
+    wand_stats_get(&stats);
+    static char settings[768];
+    if (!gesture_capture_settings_json(settings, sizeof(settings)))
+        settings[0] = '\0';
+
+    out_printf(&o, "{\"format\":2,\"firmware\":\"%s\",\"elf_sha256\":\"%s\",\"device_id\":\"%s\",",
+               app->version, elf_sha, wand_settings_get()->device_id);
+    out_printf(&o, "\"imu\":%s,\"calibration\":{\"result\":\"%s\",\"accuracy\":%u},",
+               s_imu_ids[0] ? s_imu_ids : "null", wand_stats_cal_result_str(stats.cal_result),
+               (unsigned)stats.cal_accuracy);
+    out_printf(&o, "\"settings\":{%s},", settings);
+    out_printf(&o, "\"status\":\"%s\",\"duration_ms\":%lu,\"total_arc_rad\":%.5f,\"rms_scale_rad\":%.5f,",
+               status_str(win->status), (unsigned long)win->duration_ms, (double)win->total_arc_rad,
+               (double)win->rms_scale_rad);
+
+    if (win->status == CAPTURE_OK)
+    {
+        out_printf(&o, "\"features_cols\":[\"x_norm\",\"z_norm\",\"dx\",\"dz\"],\"features\":[");
+        for (int i = 0; i < INFERENCE_WINDOW_SAMPLES; i++)
+        {
+            const GestureSample &g = win->samples[i];
+            out_printf(&o, "%s[%.6f,%.6f,%.6f,%.6f]", i ? "," : "", (double)g.x_norm, (double)g.z_norm,
+                       (double)g.dx, (double)g.dz);
+        }
+        out_printf(&o, "],");
+    }
+    else
+    {
+        out_printf(&o, "\"features\":null,");
     }
 
-    int sock = connect_to_server(host, port);
-    if (sock < 0)
-        return false;
-
-    bool ok = send_all(sock, s_tx_buf, (size_t)off);
+    // Raw readings: t in us from the first one.
+    const int64_t t0 = win->raw_count ? win->raw[0].timestamp_us : 0;
+    out_printf(&o, "\"onset_idx\":%u,\"norm_start\":%u,\"norm_count\":%u,\"t0_us\":%lld,",
+               (unsigned)win->onset_idx, (unsigned)win->norm_start, (unsigned)win->norm_count, (long long)t0);
+    out_printf(&o, "\"raw_cols\":[\"t_us\",\"ax\",\"ay\",\"az\",\"gx\",\"gy\",\"gz\",\"qw\",\"qx\",\"qy\",\"qz\","
+                   "\"accuracy\",\"stability\",\"seq\"],\"raw\":[");
+    for (int i = 0; i < win->raw_count; i++)
+    {
+        const RawImuSample &r = win->raw[i];
+        out_printf(&o, "%s[%lld,%.5f,%.5f,%.5f,%.5f,%.5f,%.5f,%.7f,%.7f,%.7f,%.7f,%u,%u,%u]", i ? "," : "",
+                   (long long)(r.timestamp_us - t0), (double)r.ax, (double)r.ay, (double)r.az, (double)r.gx,
+                   (double)r.gy, (double)r.gz, (double)r.qw, (double)r.qx, (double)r.qy, (double)r.qz,
+                   (unsigned)r.accuracy, (unsigned)r.stability, (unsigned)r.seq);
+    }
+    out_printf(&o, "]}\n");
+    out_flush(&o);
+    if (to_collector)
+        return o.ok && collector_link_send_text(s_msg_buf, o.msg_len, 10000);
     close(sock);
-    return ok;
+    return o.ok;
 }
 
 static void wifi_capture_task(void *arg)
@@ -174,16 +330,20 @@ static void wifi_capture_task(void *arg)
     {
         if (xQueueReceive(g_fusion_queue, &win, portMAX_DELAY) == pdTRUE && win != NULL)
         {
+            const bool spell = win->status == CAPTURE_OK;
+            const unsigned raw_count = win->raw_count;
             bool ok = transmit_window(win, server_host, server_port);
             gesture_window_release(win);
 
+            // Rejected captures were already shown as rejected (or, too short, not at all).
             if (ok)
             {
-                ESP_LOGI(TAG, "Uploaded 64-pt normalized spell to %s:%u",
-                         server_host, (unsigned)server_port);
-                led_status_flash(WAND_LED_SPELL_OK, 400);
+                ESP_LOGI(TAG, "Uploaded %s capture (%u raw readings) to %s", spell ? "spell" : "rejected",
+                         raw_count, collector_link_enabled() ? "the data-collection server" : server_host);
+                if (spell)
+                    led_status_flash(WAND_LED_SPELL_OK, 400);
             }
-            else
+            else if (spell)
             {
                 led_status_flash(WAND_LED_SPELL_REJECT, 500);
             }

@@ -52,6 +52,15 @@ bool sr_valid_hostname(const char *s);
 // optional :port (1-65535) and optional path. Max 127 characters.
 bool sr_valid_mqtt_uri(const char *s);
 
+// Data-collection server URL (docs/data_collection.md): "" (off), or wss:// (or
+// ws:// on a local network) followed by a host, optional :port and optional
+// path. Max 127 characters.
+bool sr_valid_collector_url(const char *s);
+
+// The wand's token for the data-collection server: "" or 24-80 characters of
+// letters, digits and - _ . ~ + / = (what token generators produce).
+bool sr_valid_collector_token(const char *s);
+
 // Checks an HTTP "Authorization: Basic ..." header value against password
 // (any user name). Guards the wand's web pages and firmware upload on the home
 // network. The comparison takes the same time however much of a guess is

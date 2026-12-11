@@ -6,21 +6,39 @@ This guide covers the complete lifecycle: capturing a clean dataset, training an
 
 ## Part A: Capturing Training Data
 
+### What a Capture Holds (and Why)
+Training data is expensive to collect, so each capture keeps everything needed to reuse it after the firmware changes. A capture is one JSON file (format 2):
+
+* **Raw IMU readings** from 1 s before the trigger to the end of the spell, at 100 Hz: the BNO08x's sample time, linear acceleration, calibrated gyro, game rotation vector, its accuracy, the stability class and the report sequence number (a gap means a lost report).
+* **The wand's result:** `status` (`ok`, `too_short`, `arc_too_small`), the 64×4 normalized spell, duration, arc and scale, and which raw readings the normalizer was given (`norm_start`, `norm_count`, `onset_idx`).
+* **Identity and settings:** firmware version and ELF SHA-256, device ID, the IMU's part number, firmware version and calibration result, and every segmentation and normalizer setting.
+* **Added by the capture server:** label, subject, casting hand, session, notes, time and the repository's git revision.
+
+Training recomputes the features from the raw readings with the PC build of the wand's own normalizer (`main/gesture_normalize.cpp` compiled into `build-host/wand_normalize.dll` by `test/run_host_tests.ps1`; `training/wand_capture.py` loads it). A change to the normalizer or its settings only means rerunning training, not capturing again. Segmentation can also be redone offline within the raw window.
+
 ### 1. Prepare the Wand & Capture Server
-1. Flash the wand in capture mode (`#define WAND_CAPTURE_MODE 1` in `main/main.cpp`). Capture mode only redirects spells to your PC; Home Assistant diagnostics and deep sleep keep working. On USB power the wand stays awake; on battery it deep-sleeps after 45 s on the table and wakes when picked up, so pick it up a moment before casting.
-2. Verify TCP port `5000` is allowed through your PC firewall (and any inter-VLAN firewall rule if the wand sits on a separate IoT subnet).
-3. Activate your Python venv and start the capture server:
+1. Build the PC normalizer once (and after any change to `main/gesture_normalize.cpp`): `.\test\run_host_tests.ps1`. The capture server uses it to check every capture.
+2. Run the guided IMU calibration (Home Assistant **Calibrate IMU** button, [Setup](setup_and_configuration.md)). Its result is recorded in each capture.
+3. Flash the wand in capture mode (`#define WAND_CAPTURE_MODE 1` in `main/main.cpp`). Capture mode only redirects spells to your PC; Home Assistant diagnostics and deep sleep keep working. On USB power the wand stays awake; on battery it deep-sleeps after 45 s on the table and wakes when picked up, so pick it up a moment before casting.
+4. Verify TCP port `5000` is allowed through your PC firewall (and any inter-VLAN firewall rule if the wand sits on a separate IoT subnet).
+5. Activate your Python venv and start the capture server:
    ```bash
-   python data/wifi_capture_gestures.py --host 0.0.0.0 --port 5000
+   python data/wifi_capture_gestures.py
    ```
-4. Enter a subject identifier (e.g., `01`) and your first spell label (must match the lowercase names in `CLASS_ORDER`, e.g., `lumos`, `nox`, `avada_kedavra`, `arresto_momentum`, `aparecium`, `expecto_patronum`, `wingardium_leviosa`, `expelliarmus`, or `negative`).
+6. Enter a subject identifier (e.g., `01`), the casting hand, optional session notes, and your first spell label (must match the lowercase names in `CLASS_ORDER`, e.g., `lumos`, `nox`, `avada_kedavra`, `arresto_momentum`, `aparecium`, `expecto_patronum`, `wingardium_leviosa`, `expelliarmus`, or `negative`).
 
 ### 2. Recording & Visual Quality Control
-After each cast, the 2D spell shape plots immediately. Inspect it before accepting:
-* Press **`y`** (or `Enter`) to save to `data/raw/subjectXX/gesture_<label>/recNNNN.csv`.
+After each cast the capture plots immediately: the normalized 2D spell, its 4 model input channels, and the raw motion energy with the trigger marked and the part given to the normalizer shaded. Check that the shaded part covers the whole stroke. Each cast also prints a check line:
+* **`PC normalizer: matches`**: the PC computes the same features from the raw readings as the wand did. A `MISMATCH` means the PC library is out of date (rebuild it) or the wand and PC code differ; stop and fix it before capturing more.
+* **`timing 100 Hz, worst gap 10 ms`**: the raw readings are evenly spaced. `LOST REPORTS` or a `GAP` means readings were dropped.
+
+Inspect the spell before accepting:
+* Press **`y`** (or `Enter`) to save to `data/raw/subjectXX/gesture_<label>/recNNNN.json`.
 * Press **`n`** to discard messy, clipped, or accidental casts.
 * Press **`l`** to switch to the next spell label without restarting the script.
 * Press **`q`** to quit.
+
+Casts the wand rejected (too short, or too little tip movement) plot too and are saved without asking to `data/raw/subjectXX/rejected/`, so threshold changes can later be checked against real casts. Training never uses them.
 
 ### 3. Dataset Collection Protocol (Minimizing Capture Effort)
 Because the 64×4 arc-length normalizer removes roll, yaw, speed, and vigor variance, you need far fewer captures than raw-IMU models—**quality and diversity matter more than sheer volume**:
@@ -45,7 +63,7 @@ Because the 64×4 arc-length normalizer removes roll, yaw, speed, and vigor vari
        --epochs 60
    ```
    What this script does automatically:
-   * Loads all `64 × 4` CSVs and maps folder names to the exact `GestureType` enum indices in `main/data_types.h`.
+   * Loads every capture under `gesture_*` folders, recomputes its `64 × 4` features from the raw readings with the PC build of the wand's normalizer (`--wand-features` uses the ones the wand computed instead), and maps folder names to the exact `GestureType` enum indices in `main/data_types.h`.
    * Performs a **subject-disjoint train/validation split** (preventing personal-cadence leakage).
    * Applies physics-valid 2D augmentations ($\pm 15^\circ$ rotation, $0.8\text{x}\text{--}1.25\text{x}$ X/Z aspect stretch, endpoint trim jitter, light noise)—**never** mirroring X or Z.
    * Trains a compact `[1, 64, 1, 4]` Depthwise-Separable Conv2D network for ESP-NN SIMD.

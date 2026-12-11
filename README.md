@@ -27,7 +27,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 | `4` | **Arresto Momentum** | Tall **'M'** | Pause / Stop Media |
 | `5` | **Aparecium** | Closed **triangle** | Toggle Room Scene / Lamps |
 | `6` | **Expecto Patronum** | Smooth **CCW circle** | Evening / Comfort Scene |
-| `7` | **Wingardium Leviosa** | Smooth **S-wave + upward flick** | Shades Up / Fan / Volume Up |
+| `7` | **Wingardium Leviosa** | Wave **left to right + downward flick** | Shades Up / Fan / Volume Up |
 | `8` | **Expelliarmus** | Crisp **'┐' right-then-down corner** | Lock / Mute / Cancel |
 | `9` | *Riddikulus* *(optional)* | Horizontal **flat trough** | Media Play / Skip |
 | `10` | *Morsmorde* *(optional)* | Vertical **self-crossing teardrop** | Security / Away Mode |
@@ -54,6 +54,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 | [**Firmware Updates (OTA)**](docs/ota_updates.md) | Updating a sealed wand over Wi-Fi: uploading a build from the settings page or the PC, signing, automatic rollback. |
 | [**Wi-Fi Design**](docs/wifi_design.md) | How the wand connects fast, roams between access points and repairs its own connection; when the setup portal opens; recommended router (UniFi) settings; Home Assistant diagnostics. |
 | [**Build & Test Guide**](docs/build_and_test.md) | Building & flashing the ESP32-S3, running the host-side unit tests (normalization, Wi-Fi policy, IMU calibration), and live 2D spell verification (`--verify-only`) before recording training data. |
+| [**Guided Data Collection**](docs/data_collection.md) | The self-service, gamified app that collects training and tuning data from family and friends: what is recorded and why, the curriculum, the spell references, and how recordings become training data. Its server runs in Docker on a home server ([collector/README.md](collector/README.md)). |
 | [**Training & Deployment Guide**](docs/training_and_deployment.md) | Collecting training data (spells + `negative` class), training and exporting the INT8 model to `main/model.cpp`, switching to live inference mode, and configuring Home Assistant automations. |
 
 ---
@@ -84,6 +85,7 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── wifi_design.md              # Wi-Fi supervisor design, router settings, HA diagnostics
 │   ├── ota_updates.md              # Firmware updates over Wi-Fi: upload, signing, rollback
 │   ├── build_and_test.md           # ESP-IDF build, host unit tests, live 2D verification
+│   ├── data_collection.md          # Guided data-collection app: design, curriculum, session data
 │   └── training_and_deployment.md  # Data capture, INT8 training, HA deployment
 ├── main/
 │   ├── main.cpp                    # Mode switch (capture vs. inference) & power mgmt init
@@ -109,13 +111,16 @@ The default firmware and training pipeline target **8 core topologically distinc
 │   ├── usb_log.cpp/.h              # Logging only while on USB power
 │   ├── crash_report.cpp/.h         # Last saved crash (core dump) summarised for Home Assistant
 │   ├── crash_summary.c/.h          # Pure-C one-line crash summary (host-tested)
-│   ├── wifi_capture_task.cpp/.h    # TCP 64x4 CSV streamer for training & live 2D verify
+│   ├── wifi_capture_task.cpp/.h    # TCP capture streamer (raw IMU + 64x4 spell, JSON) for training & live verify
+│   ├── raw_stream.cpp/.h           # Every IMU reading + detector state, for detector tuning (dev builds)
+│   ├── collector_link.cpp/.h       # TLS WebSocket to the data-collection server (dev builds)
 │   ├── serial_capture_task.cpp/.h  # Optional UART 64x4 CSV streamer
 │   ├── led_status.cpp/.h           # Event-driven RGB status LEDs (LP5813, OMGS3 onboard LED or GPIO PWM backend)
 │   ├── haptic.cpp/.h               # Optional vibration motor pulse on accepted spells
 │   └── magic_wand.yaml             # Home Assistant dashboard card (event + battery + RSSI)
 ├── data/
-│   └── wifi_capture_gestures.py    # Real-time 2D spell visualizer & CSV capture server
+│   └── wifi_capture_gestures.py    # Capture server: plots each cast, saves training captures (JSON)
+├── collector/                      # Data-collection server (Docker, behind the reverse proxy): app, admin, wand link
 ├── training/
 │   └── training_script.py          # Subject-split Conv2D trainer & INT8 model.cpp exporter
 ├── test/

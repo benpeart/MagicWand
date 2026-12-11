@@ -6,7 +6,10 @@ End-to-end training & ESP32-S3 TFLite Micro export pipeline for the 64-point,
 4-channel (x_norm, z_norm, dx, dz) Magic Wand spell dataset.
 
 Features:
-  - Loads captures directly from data/raw/subjectXX/gesture_<label>/recNNNN.csv
+  - Loads captures from data/raw/subjectXX/gesture_<label>/recNNNN.json and
+    computes their features from the raw IMU readings with the PC build of the
+    wand's own normalizer (training/wand_capture.py; build it with
+    test/run_host_tests.ps1), so a normalizer change needs no new captures
   - Maps labels to exact GestureType enum indices in main/data_types.h (0 = negative/none)
   - Splits by subject (zero cadence leakage across subjects; stratified fallback if 1 subject)
   - Applies physics-valid 2D augmentations (rotation +/-15 deg, aspect stretch 0.8-1.25x,
@@ -23,6 +26,8 @@ from typing import Dict, List, Tuple
 import numpy as np
 import tensorflow as tf
 from tensorflow.keras import layers, models
+
+import wand_capture  # Same folder: capture files and the wand's normalizer
 
 SAMPLES_PER_GESTURE = 64
 CHANNELS = 4
@@ -49,32 +54,26 @@ LABEL_ALIASES = {
 }
 
 
-def load_csv_sample(csv_path: Path) -> np.ndarray:
-    """Loads one 64x4 capture file (skipping optional '#' metadata line and header)."""
-    rows = []
-    with csv_path.open("r", encoding="utf-8") as f:
-        header = None
-        for raw_line in f:
-            line = raw_line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if header is None:
-                header = [c.strip().lower() for c in line.split(",")]
-                ix = header.index("x_norm")
-                iz = header.index("z_norm")
-                idx_c = header.index("dx")
-                idz_c = header.index("dz")
-                continue
-            parts = [float(v) for v in line.split(",")]
-            rows.append([parts[ix], parts[iz], parts[idx_c], parts[idz_c]])
-
-    arr = np.asarray(rows, dtype=np.float32)
+def load_capture_sample(path: Path, wand_features: bool) -> np.ndarray:
+    """One capture's 64x4 features. By default they are recomputed from its raw
+    readings with the PC build of the wand's normalizer (training/wand_capture.py),
+    so a normalizer change needs no new captures. wand_features: use the
+    features the wand computed at capture time instead."""
+    cap = wand_capture.load(path)
+    if wand_features:
+        if cap.get("features") is None:
+            raise ValueError("the wand rejected it")
+        arr = np.asarray(cap["features"], dtype=np.float32)
+    else:
+        arr, _ = wand_capture.normalize(cap)
+        if arr is None:
+            raise ValueError("the current normalizer rejects it")
     if arr.shape != (SAMPLES_PER_GESTURE, CHANNELS):
-        raise ValueError(f"{csv_path}: expected shape {(SAMPLES_PER_GESTURE, CHANNELS)}, got {arr.shape}")
+        raise ValueError(f"expected shape {(SAMPLES_PER_GESTURE, CHANNELS)}, got {arr.shape}")
     return arr
 
 
-def load_dataset(raw_dir: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
+def load_dataset(raw_dir: Path, wand_features: bool = False) -> Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]]:
     X_list: List[np.ndarray] = []
     y_list: List[int] = []
     subjects: List[str] = []
@@ -84,6 +83,7 @@ def load_dataset(raw_dir: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Lis
         if not subject_dir.is_dir():
             continue
         subj = subject_dir.name
+        # rejected/ (captures the wand turned down) is not a gesture_* folder: never trained on.
         for gesture_dir in sorted(subject_dir.glob("gesture_*")):
             if not gesture_dir.is_dir():
                 continue
@@ -93,18 +93,18 @@ def load_dataset(raw_dir: Path) -> Tuple[np.ndarray, np.ndarray, np.ndarray, Lis
                 print(f"SKIP unknown label folder: {gesture_dir} ('{label}' not in CLASS_ORDER)")
                 continue
             cls_idx = CLASS_ORDER.index(label)
-            for csv_file in sorted(gesture_dir.glob("rec*.csv")):
+            for rec in sorted(gesture_dir.glob("rec*.json")):
                 try:
-                    sample = load_csv_sample(csv_file)
+                    sample = load_capture_sample(rec, wand_features)
                     X_list.append(sample)
                     y_list.append(cls_idx)
                     subjects.append(subj)
                     present_classes.add(cls_idx)
                 except Exception as exc:
-                    print(f"WARN skipping {csv_file}: {exc}")
+                    print(f"WARN skipping {rec}: {exc}")
 
     if not X_list:
-        raise RuntimeError(f"No valid 64x4 captures found under {raw_dir}")
+        raise RuntimeError(f"No usable captures found under {raw_dir}")
 
     # Determine output head size (covers highest present enum index + 1)
     num_classes = max(present_classes) + 1
@@ -301,9 +301,14 @@ def main() -> None:
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--tflite-out", type=Path, default=Path("training/magic_wand_int8.tflite"))
     parser.add_argument("--cpp-out", type=Path, default=Path("main/model.cpp"))
+    parser.add_argument("--wand-features", action="store_true",
+                        help="train on the features the wand computed at capture time instead of "
+                             "recomputing them from the raw readings")
     args = parser.parse_args()
 
-    X, y, subjects, class_names = load_dataset(args.data_dir)
+    if not args.wand_features:
+        print(f"Normalizer: {wand_capture.library_path()} {wand_capture.normalizer_settings()}")
+    X, y, subjects, class_names = load_dataset(args.data_dir, args.wand_features)
     num_classes = len(class_names)
     print(f"Loaded {len(X)} captures across {num_classes} classes: {class_names}")
 

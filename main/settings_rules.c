@@ -237,6 +237,30 @@ bool sr_valid_mqtt_uri(const char *s)
     return valid_uri(s, schemes, sizeof(schemes) / sizeof(schemes[0]));
 }
 
+bool sr_valid_collector_url(const char *s)
+{
+    static const char *const schemes[] = {"wss://", "ws://"};
+    return s && (s[0] == '\0' || valid_uri(s, schemes, sizeof(schemes) / sizeof(schemes[0])));
+}
+
+bool sr_valid_collector_token(const char *s)
+{
+    if (!s)
+        return false;
+    const size_t n = strlen(s);
+    if (n == 0)
+        return true;
+    if (n < 24 || n > 80)
+        return false;
+    for (; *s; s++)
+    {
+        const char c = *s;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || strchr("-_.~+/=", c)))
+            return false;
+    }
+    return true;
+}
+
 static int b64_value(char c)
 {
     if (c >= 'A' && c <= 'Z') return c - 'A';

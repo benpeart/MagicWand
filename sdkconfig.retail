@@ -21,3 +21,7 @@ CONFIG_BOOTLOADER_LOG_LEVEL_NONE=y
 
 # No sleep_test command: it makes the wand sleep on request, for timing tests only.
 # CONFIG_WAND_SLEEP_TEST is not set
+# CONFIG_WAND_RAW_STREAM is not set
+# CONFIG_WAND_COLLECTOR is not set
+# No TLS in retail, so mbedTLS (Wi-Fi security only) keeps its default internal RAM.
+CONFIG_MBEDTLS_INTERNAL_MEM_ALLOC=y

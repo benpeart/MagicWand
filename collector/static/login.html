@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Magic Wand — sign in</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/login.js" defer></script>
+</head>
+<body>
+<main class="login">
+  <h1>Magic Wand</h1>
+  <form class="panel" method="post" action="/login">
+    <label for="password" id="prompt">Password</label>
+    <input id="password" name="password" type="password" autocomplete="current-password" autofocus required>
+    <input id="next" name="next" type="hidden" value="/">
+    <p class="error" id="error"></p>
+    <button class="primary" type="submit">Sign in</button>
+  </form>
+</main>
+</body>
+</html>

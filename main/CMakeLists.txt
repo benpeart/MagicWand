@@ -28,6 +28,10 @@ idf_component_register(
         # Last crash summary for Home Assistant (crash_report.cpp)
         espcoredump
         esp_partition
+        # Data-collection server link (collector_link.cpp)
+        json
+        mbedtls
+        esp_websocket_client
 
         # Third-party libs
         esp-tflite-micro

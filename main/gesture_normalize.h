@@ -38,15 +38,6 @@ extern "C" {
 // Soft RMS scale floor (radians) to prevent tiny jitters from scaling up to +/-1.0
 #define TIP_RMS_FLOOR_RAD       (0.15f)
 
-// Raw IMU sample captured in sensor body frame
-typedef struct
-{
-    int64_t timestamp_us; // monotonic timestamp in microseconds
-    float ax, ay, az;     // linear acceleration in sensor body frame (m/s^2)
-    float gx, gy, gz;     // calibrated gyroscope in sensor body frame (rad/s)
-    float qw, qx, qy, qz; // BNO08x Game Rotation Vector (body -> world unit quaternion)
-} RawImuSample;
-
 // Computes combined orientation-invariant motion energy from linear accel and gyro magnitudes.
 float compute_motion_energy(float ax, float ay, float az, float gx, float gy, float gz);
 

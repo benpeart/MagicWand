@@ -225,5 +225,13 @@ CONFIG_WAND_LP5813_DC_BLUE=200
 CONFIG_WAND_HAPTIC_GPIO=7
 CONFIG_WAND_HAPTIC_PULSE_MS=40
 
-# Boot/wake timing: MQTT "sleep_test" command (main/boot_profile.h). Off in retail.
+# Development MQTT commands: "sleep_test" (boot/wake timing, main/boot_profile.h) and
+# "raw_stream" (spell detector tuning, main/raw_stream.h). Off in retail.
 CONFIG_WAND_SLEEP_TEST=y
+CONFIG_WAND_RAW_STREAM=y
+# The data-collection server link (main/collector_link.h). Its URL and token are
+# entered in the setup portal; never put the token here. Off in retail.
+CONFIG_WAND_COLLECTOR=y
+# Its TLS needs ~40 KB while connecting; internal RAM fell to 583 bytes free with it
+# there, so mbedTLS allocates from PSRAM instead. Retail has no TLS: internal there.
+CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y

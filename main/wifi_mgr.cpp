@@ -343,6 +343,10 @@ static const char PORTAL_HTML[] =
     "<label>Prompt for IMU calibration until done</label><select name='cal_prompt'><option value=''></option><option value='1'>On</option><option value='0'>Off</option></select>"
     "<label>Training capture server</label><input name='cap_host' maxlength='63'>"
     "<label>Training capture port</label><input name='cap_port' type='number'>"
+#if CONFIG_WAND_COLLECTOR
+    "<label>Data collection server (wss://host/wand; empty = off)</label><input name='col_url' maxlength='127'>"
+    "<label>Data collection wand token</label><input name='col_token' type='password' maxlength='80'>"
+#endif
     "</details>"
 
     "<button type='submit' class='btn-primary'>Save &amp; Restart</button>"

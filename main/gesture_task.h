@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -55,6 +56,10 @@ void gesture_task_request_sleep_test(uint32_t seconds, bool quiet, bool motion);
 // and the sensor reached medium accuracy. The result is kept in wand_stats.
 // See docs/setup_and_configuration.md for the user procedure.
 void gesture_task_request_calibration(void);
+
+// The segmentation and normalizer settings that shape a capture, written into
+// buf as JSON object members (no braces). Returns the length, 0 if it did not fit.
+size_t gesture_capture_settings_json(char *buf, size_t len);
 
 // IMU health for Home Assistant diagnostics.
 typedef struct

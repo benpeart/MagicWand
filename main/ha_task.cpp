@@ -4,6 +4,7 @@
 #include "battery_state.h"
 #include "boot_profile.h"
 #include "power_log.h"
+#include "raw_stream.h"
 #include "led_status.h"
 #include "haptic.h"
 #include "queues.h"
@@ -566,6 +567,25 @@ static void handle_command(const esp_mqtt_event_handle_t event)
         else
         {
             ESP_LOGW(TAG, "Bad sleep_test command '%s'", arg);
+        }
+    }
+#endif
+#if CONFIG_WAND_RAW_STREAM
+    else if (event->data_len > 10 && event->data_len < 24 && strncmp(event->data, "raw_stream", 10) == 0)
+    {
+        // "raw_stream <seconds>" (raw_stream.h; 0 stops); not shown in Home Assistant.
+        char arg[24];
+        memcpy(arg, event->data, event->data_len);
+        arg[event->data_len] = '\0';
+        unsigned secs = 0;
+        if (sscanf(arg + 10, "%u", &secs) == 1 && secs <= 3600)
+        {
+            ESP_LOGI(TAG, "Raw IMU stream: %u s", secs);
+            raw_stream_request(secs);
+        }
+        else
+        {
+            ESP_LOGW(TAG, "Bad raw_stream command '%s'", arg);
         }
     }
 #endif

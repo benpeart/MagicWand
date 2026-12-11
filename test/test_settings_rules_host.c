@@ -125,6 +125,23 @@ static void test_host_and_uri(void)
     CHECK(!sr_valid_mqtt_uri("mqtt://broker:"));
     CHECK(!sr_valid_mqtt_uri("mqtt://bro ker"));
     CHECK(!sr_valid_mqtt_uri("mqtt://broker/pa th"));
+
+    printf("collector url / token\n");
+    CHECK(sr_valid_collector_url(""));
+    CHECK(sr_valid_collector_url("wss://wand.peartcraft.com/wand"));
+    CHECK(sr_valid_collector_url("ws://192.168.1.198:5000/wand"));
+    CHECK(!sr_valid_collector_url("https://wand.peartcraft.com/wand"));
+    CHECK(!sr_valid_collector_url("mqtt://broker"));
+    CHECK(!sr_valid_collector_url("wss://"));
+    CHECK(!sr_valid_collector_url("wss://host:0/wand"));
+    CHECK(!sr_valid_collector_url("wss://ho st/wand"));
+    CHECK(sr_valid_collector_token(""));
+    CHECK(sr_valid_collector_token("abcdefghijklmnopqrstuvwx"));                 // 24
+    CHECK(sr_valid_collector_token("Abc-_.~+/=0123456789abcdefghij"));
+    CHECK(!sr_valid_collector_token("abcdefghijklmnopqrstuvw"));                 // 23
+    CHECK(!sr_valid_collector_token("abcdefghijklmnopqrstuvwx yz"));             // space
+    CHECK(!sr_valid_collector_token("abcdefghijklmnopqrstuvwx\"z"));            // quote
+    CHECK(!sr_valid_collector_token("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")); // 81
 }
 
 static void test_hostname(void)

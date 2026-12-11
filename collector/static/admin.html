@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Magic Wand — admin</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/admin.js" defer></script>
+</head>
+<body>
+<main>
+  <div class="row spread">
+    <h1>Magic Wand — admin</h1>
+    <div class="row muted"><a href="/">App</a><a href="/logout">Sign out</a></div>
+  </div>
+
+  <div class="panel">
+    <h2>Wands</h2>
+    <div id="wands" class="muted lines">No wand connected.</div>
+  </div>
+
+  <div class="panel">
+    <h2>Sessions running</h2>
+    <div id="live" class="muted">None.</div>
+  </div>
+
+  <div class="panel">
+    <div class="row spread">
+      <h2>People</h2>
+      <a class="button" href="/api/admin/download">Download all data (zip)</a>
+    </div>
+    <p class="error" id="error"></p>
+    <table>
+      <thead><tr><th>Name</th><th>Hand</th><th>Age</th><th>Points</th><th>Sessions</th><th>Captures</th><th>Lost readings</th><th></th></tr></thead>
+      <tbody id="people"></tbody>
+    </table>
+  </div>
+</main>
+</body>
+</html>

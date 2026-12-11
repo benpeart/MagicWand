@@ -35,6 +35,11 @@ static_assert(sizeof(CONFIG_WAND_PORTAL_PASSWORD) - 1 >= 8 && sizeof(CONFIG_WAND
 #else
 #define DEF_WEB_ON_USB 0
 #endif
+#ifdef CONFIG_WAND_COLLECTOR_URL
+#define DEF_COLLECTOR_URL CONFIG_WAND_COLLECTOR_URL
+#else
+#define DEF_COLLECTOR_URL ""
+#endif
 
 // =========================================================================
 // Field table
@@ -112,6 +117,10 @@ static const Field FIELDS[] = {
     TEXT("cap_host", "Capture server host", cap_host, CONFIG_WAND_CAPTURE_HOST, sr_valid_host),
     INT("cap_port", "Capture server port", cap_port, CONFIG_WAND_CAPTURE_PORT, 1, 65535),
     BOOL("web_usb", "Web access on USB power", web_on_usb, DEF_WEB_ON_USB),
+#if CONFIG_WAND_COLLECTOR
+    TEXT("col_url", "Data collection server (wss://host/wand)", col_url, DEF_COLLECTOR_URL, sr_valid_collector_url),
+    SECRET("col_token", "Data collection wand token (24-80 characters)", col_token, "", sr_valid_collector_token),
+#endif
 };
 #define FIELD_COUNT (sizeof(FIELDS) / sizeof(FIELDS[0]))
 

@@ -1,6 +1,9 @@
 dependencies:
   espressif/esp-tflite-micro:
     version: '~1.4.4'
+  # Data-collection server link (main/collector_link.cpp)
+  espressif/esp_websocket_client:
+    version: '^1.4.0'
   # BNO085 driver (SPI, CEVA's SH-2 library). The component manager
   # downloads the tagged release into managed_components/.
   esp-bno08x-sh2:

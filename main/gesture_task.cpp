@@ -28,6 +28,7 @@
 #include "wand_settings.h"
 #include "boot_profile.h"
 #include "power_log.h"
+#include "raw_stream.h"
 
 // =========================================================================
 // Task & Timing Configuration
@@ -116,6 +117,8 @@ struct ImuLatest
     ImuVec3 gyro;      // Calibrated gyroscope, rad/s
     ImuStability stability;
     uint32_t rv_seq;   // Counts game rotation vectors received
+    int64_t rv_ts_us;  // When the BNO08x sampled the game rotation vector (0 = unknown)
+    uint8_t rv_report_seq; // Its report sequence number
 };
 
 static ImuLatest s_imu = {
@@ -123,6 +126,8 @@ static ImuLatest s_imu = {
     {0.0f, 0.0f, 0.0f, IMU_ACCURACY_UNDEFINED},
     {0.0f, 0.0f, 0.0f, IMU_ACCURACY_UNDEFINED},
     ImuStability::UNDEFINED,
+    0,
+    0,
     0,
 };
 static portMUX_TYPE s_imu_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -166,6 +171,8 @@ static void on_imu_report(const sh2_SensorValue_t *v, void *arg)
         s_imu.rv_game = {v->un.gameRotationVector.real, v->un.gameRotationVector.i,
                          v->un.gameRotationVector.j, v->un.gameRotationVector.k, accuracy};
         s_imu.rv_seq++;
+        s_imu.rv_ts_us = (int64_t)v->timestamp;
+        s_imu.rv_report_seq = v->sequence;
         new_rv = true;
         break;
     case SH2_LINEAR_ACCELERATION:
@@ -200,13 +207,11 @@ static bool imu_snapshot(ImuLatest *out, uint32_t *last_seq)
     return fresh;
 }
 
-// Ring capacity holds max capture (300 + 21 + 16 = 337 @ 100 Hz) + headroom
-#define RING_CAPACITY           448
+// Holds the longest capture (300 + 21 + 16 = 337 @ 100 Hz) plus the raw pre-roll
+#define RING_CAPACITY           RAW_CAPTURE_SAMPLES
 static RawImuSample ring_buffer[RING_CAPACITY];
 static int ring_head = 0;
 static int ring_count = 0;
-
-static RawImuSample capture_scratch[RING_CAPACITY];
 
 static volatile bool s_calibration_requested = false;
 
@@ -482,7 +487,7 @@ static void enter_deep_sleep(uint32_t test_timer_s = 0, bool quiet = false, bool
     // Nor during a firmware upload, while a new firmware is still unconfirmed
     // (a reset then would roll it back), or on USB power while the web pages
     // are offered on the home network (so the wand can be reached).
-    if (ota_update_blocks_sleep() || (test_timer_s == 0 && wifi_mgr_web_keeps_awake()))
+    if (ota_update_blocks_sleep() || (test_timer_s == 0 && (wifi_mgr_web_keeps_awake() || raw_stream_active())))
     {
         ESP_LOGD(TAG, "Deep sleep deferred (firmware update or web access on USB power)");
         return;
@@ -605,56 +610,102 @@ static void enter_low_battery_shutdown(bool imu_running)
 // =========================================================================
 // Gesture Capture Processing Helper
 // =========================================================================
-static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int64_t gesture_start_ts)
+// Sends one capture downstream: the raw readings from RAW_PREROLL_MS before the
+// trigger to now, and (unless too_short) the normalized spell. Rejected
+// captures go too, marked: the capture server keeps them, the recognizer
+// drops them.
+static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int64_t gesture_start_ts,
+                                     bool too_short)
 {
-    int total_samples = PRE_TRIGGER_SAMPLES + samples_since_trigger + 1;
-    if (total_samples > RING_CAPACITY)
-        total_samples = RING_CAPACITY;
-    if (total_samples > ring_count)
-        total_samples = ring_count;
-
-    int start_idx = ring_head - total_samples;
-    start_idx %= RING_CAPACITY;
-    if (start_idx < 0)
-        start_idx += RING_CAPACITY;
-
-    int copied = ring_copy_contiguous(start_idx, total_samples, capture_scratch);
-    int onset_hint = copied - 1 - samples_since_trigger;
-    if (onset_hint < 0)
-        onset_hint = 0;
+    // What the normalizer gets: PRE_TRIGGER_SAMPLES before the trigger to now.
+    int norm_count = PRE_TRIGGER_SAMPLES + samples_since_trigger + 1;
+    if (norm_count > ring_count)
+        norm_count = ring_count;
+    // What the raw capture holds: RAW_PREROLL_SAMPLES before the trigger to now.
+    int raw_count = norm_count - PRE_TRIGGER_SAMPLES + RAW_PREROLL_SAMPLES;
+    if (raw_count < norm_count)
+        raw_count = norm_count;
+    if (raw_count > ring_count)
+        raw_count = ring_count;
 
     GestureWindow *win = gesture_window_acquire(pdMS_TO_TICKS(50));
     if (!win)
     {
         ESP_LOGW(TAG, "No free GestureWindow slots (downstream busy); dropping capture");
-        led_status_flash(WAND_LED_SPELL_REJECT, 450);
+        if (!too_short)
+            led_status_flash(WAND_LED_SPELL_REJECT, 450);
         return;
     }
 
-    int n = normalize_raw_gesture(capture_scratch, copied, onset_hint, win);
-    if (n == INFERENCE_WINDOW_SAMPLES)
+    int start_idx = (ring_head - raw_count) % RING_CAPACITY;
+    if (start_idx < 0)
+        start_idx += RING_CAPACITY;
+    const int copied = ring_copy_contiguous(start_idx, raw_count, win->raw);
+    int onset = copied - 1 - samples_since_trigger;
+    if (onset < 0)
+        onset = 0;
+    win->raw_count = (uint16_t)copied;
+    win->norm_start = (uint16_t)(copied - norm_count);
+    win->norm_count = (uint16_t)norm_count;
+    win->onset_idx = (uint16_t)onset;
+    win->timestamp_us = now;
+    win->duration_ms = 0;
+    win->total_arc_rad = 0.0f;
+    win->rms_scale_rad = 0.0f;
+    memset(win->samples, 0, sizeof(win->samples));
+
+    int n = 0;
+    if (too_short)
     {
-        if (xQueueSend(g_fusion_queue, &win, pdMS_TO_TICKS(50)) == pdTRUE)
-        {
-            uint32_t total_ms = (uint32_t)((now - gesture_start_ts) / 1000LL);
-            ESP_LOGI(TAG, "Emitted %d-pt 2D gesture (raw=%d, active=%u ms, total=%u ms, arc=%.2f rad, rms=%.2f rad)",
-                     n, copied, (unsigned)win->duration_ms, (unsigned)total_ms,
-                     win->total_arc_rad, win->rms_scale_rad);
-        }
-        else
-        {
-            ESP_LOGW(TAG, "g_fusion_queue send failed; releasing window");
-            gesture_window_release(win);
-        }
+        win->status = CAPTURE_TOO_SHORT;
     }
     else
     {
+        n = normalize_raw_gesture(win->raw + win->norm_start, norm_count, onset - win->norm_start, win);
+        win->status = (n == INFERENCE_WINDOW_SAMPLES) ? CAPTURE_OK : CAPTURE_ARC_TOO_SMALL;
+    }
+
+    if (win->status == CAPTURE_OK)
+    {
+        uint32_t total_ms = (uint32_t)((now - gesture_start_ts) / 1000LL);
+        ESP_LOGI(TAG, "Emitted %d-pt 2D gesture (raw=%d, active=%u ms, total=%u ms, arc=%.2f rad, rms=%.2f rad)",
+                 n, norm_count, (unsigned)win->duration_ms, (unsigned)total_ms,
+                 win->total_arc_rad, win->rms_scale_rad);
+    }
+    else if (win->status == CAPTURE_ARC_TOO_SMALL)
+    {
         ESP_LOGI(TAG, "Gesture rejected by normalizer (arc < %.2f rad or degenerate, raw=%d)",
-                 MIN_GESTURE_ARC_RAD, copied);
-        gesture_window_release(win);
+                 MIN_GESTURE_ARC_RAD, norm_count);
         led_status_flash(WAND_LED_SPELL_REJECT, 450);
         wand_stats_spell_rejected();
     }
+
+    if (xQueueSend(g_fusion_queue, &win, pdMS_TO_TICKS(50)) != pdTRUE)
+    {
+        ESP_LOGW(TAG, "g_fusion_queue send failed; releasing window");
+        gesture_window_release(win);
+    }
+}
+
+// The settings that shape a capture, as JSON members (wifi_capture_task sends
+// them with each capture, so the PC knows what produced its data).
+size_t gesture_capture_settings_json(char *buf, size_t len)
+{
+    const int n = snprintf(buf, len,
+        "\"imu_rate_hz\":%d,\"pre_trigger_ms\":%d,\"raw_preroll_ms\":%d,\"max_gesture_ms\":%d,"
+        "\"post_padding_ms\":%d,\"min_gesture_ms\":%d,\"still_ms\":%d,"
+        "\"moving_start_thresh\":%.3f,\"moving_stop_thresh\":%.3f,\"smooth_alpha\":%.3f,"
+        "\"aim_pitch_min_deg\":%.1f,\"aim_pitch_max_deg\":%.1f,"
+        "\"motion_accel_ref_mps2\":%.3f,\"motion_gyro_ref_radps\":%.3f,"
+        "\"trim_margin_ms\":%d,\"trim_energy_thresh\":%.3f,\"min_gesture_arc_rad\":%.3f,"
+        "\"tip_rms_floor_rad\":%.3f,\"shaft_axis\":[%.3f,%.3f,%.3f],\"samples\":%d",
+        IMU_RATE_HZ, PRE_TRIGGER_MS, RAW_PREROLL_MS, MAX_GESTURE_MS, POST_PADDING_MS, MIN_GESTURE_MS,
+        STILL_MS, (double)MOVING_START_THRESH, (double)MOVING_STOP_THRESH, (double)SMOOTH_ALPHA,
+        (double)AIM_PITCH_MIN_DEG, (double)AIM_PITCH_MAX_DEG, (double)MOTION_ACCEL_REF_MPS2,
+        (double)MOTION_GYRO_REF_RADPS, TRIM_MARGIN_MS, (double)TRIM_ENERGY_THRESH,
+        (double)MIN_GESTURE_ARC_RAD, (double)TIP_RMS_FLOOR_RAD, (double)WAND_SHAFT_AXIS_X,
+        (double)WAND_SHAFT_AXIS_Y, (double)WAND_SHAFT_AXIS_Z, INFERENCE_WINDOW_SAMPLES);
+    return (n > 0 && (size_t)n < len) ? (size_t)n : 0;
 }
 
 // =========================================================================
@@ -784,7 +835,12 @@ static void gesture_task(void *arg)
         }
 
         RawImuSample s = {};
-        s.timestamp_us = now;
+        // The BNO08x's own sample time: the task runs a variable time after it
+        // (light sleep, other work), which would add jitter to the timing.
+        s.timestamp_us = latest.rv_ts_us > 0 ? latest.rv_ts_us : now;
+        s.accuracy = game_rv.accuracy;
+        s.stability = static_cast<uint8_t>(latest.stability);
+        s.seq = latest.rv_report_seq;
         s.ax = lin_accel.x;
         s.ay = lin_accel.y;
         s.az = lin_accel.z;
@@ -971,6 +1027,7 @@ static void gesture_task(void *arg)
                 {
                     ESP_LOGI(TAG, "Gesture rejected: too short (active=%u ms < %d ms)",
                              (unsigned)active_ms, MIN_GESTURE_MS);
+                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, true);
                     state = GestureState::IDLE;
                     wifi_mgr_set_app_busy(false);
                     led_status_set(WAND_LED_ARMED);
@@ -978,7 +1035,7 @@ static void gesture_task(void *arg)
                 else if (stillness_exceeded)
                 {
                     // The pause that ended this spell also arms the next one.
-                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
+                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false);
                     wifi_mgr_set_app_busy(false);
                     state = GestureState::IDLE;
                     led_status_set(WAND_LED_ARMED);
@@ -1001,7 +1058,7 @@ static void gesture_task(void *arg)
 
             if (now >= gesture_complete_deadline || buffer_full)
             {
-                process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts);
+                process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false);
                 wifi_mgr_set_app_busy(false);
                 state = GestureState::COOLDOWN;
                 cooldown_still_start_ts = 0;
@@ -1029,6 +1086,9 @@ static void gesture_task(void *arg)
             break;
         }
         }
+
+        // Development: the reading and what the detector made of it (raw_stream.h).
+        raw_stream_push(&s, static_cast<uint8_t>(state), smoothed_motion_energy, now);
     }
 }
 

@@ -59,6 +59,19 @@ wand_host_test(crash_summary
 wand_host_test(battery_state
     SOURCES ${MAIN_DIR}/battery_state.c test_battery_state_host.c)
 
+# Not a test: the spell normalizer as a shared library for the training tools
+# (training/wand_capture.py loads it), so features on the PC come from the
+# same code as on the wand.
+add_library(wand_normalize SHARED ${MAIN_DIR}/gesture_normalize.cpp wand_normalize_lib.cpp)
+target_include_directories(wand_normalize PRIVATE ${MAIN_DIR})
+if(MSVC)
+    target_compile_options(wand_normalize PRIVATE /W4 /WX /utf-8 /fp:precise)
+    target_compile_definitions(wand_normalize PRIVATE _USE_MATH_DEFINES _CRT_SECURE_NO_WARNINGS)
+else()
+    target_compile_options(wand_normalize PRIVATE -Wall -Wextra -Werror)
+    target_link_libraries(wand_normalize PRIVATE m)
+endif()
+
 # PowerShell checks (need pwsh 7): the firmware-upload tool against a mock
 # wand, and the partition/rollback/signing configuration updates depend on.
 find_program(PWSH_EXE pwsh)

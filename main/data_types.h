@@ -24,6 +24,28 @@ extern "C" {
 #define POST_PADDING_MS          150
 #define POST_PADDING_SAMPLES     (((IMU_RATE_HZ * POST_PADDING_MS) / 1000) + 1)
 
+// Raw IMU history kept by gesture_task (4.48 s at 100 Hz): the longest spell
+// (3 s + its tail) plus RAW_PREROLL_MS before the trigger.
+#define RAW_CAPTURE_SAMPLES      448
+
+// Each capture carries the raw readings from this long before the trigger to
+// the end of the spell, so it can be segmented and normalized again on the PC
+// (training data stays valid when the normalizer or thresholds change).
+#define RAW_PREROLL_MS           1000
+#define RAW_PREROLL_SAMPLES      ((IMU_RATE_HZ * RAW_PREROLL_MS) / 1000)
+
+// One IMU reading, taken when a game rotation vector arrives (100 Hz).
+typedef struct
+{
+    int64_t timestamp_us; // When the BNO08x sampled it (its report timestamp, esp_timer base)
+    float ax, ay, az;     // linear acceleration in sensor body frame (m/s^2)
+    float gx, gy, gz;     // calibrated gyroscope in sensor body frame (rad/s)
+    float qw, qx, qy, qz; // BNO08x Game Rotation Vector (body -> world unit quaternion)
+    uint8_t accuracy;     // Game rotation vector accuracy (0-3)
+    uint8_t stability;    // BNO08x stability classifier (0 unknown, 1 on table, 2 stationary, 3 stable, 4 motion)
+    uint8_t seq;          // Game rotation vector report sequence number (a gap = a lost report)
+} RawImuSample;
+
 // =========================================================================
 // Normalized ML Input Geometry: [1, 64, 1, 4]
 // =========================================================================
@@ -43,6 +65,15 @@ typedef struct
 
 // Complete normalized gesture window passed by pointer via g_fusion_queue
 // (backed by a static ping-pong pool in queues.cpp to avoid large queue copies).
+// What the wand made of a capture. Rejected captures go downstream too, with
+// their raw readings: the capture server keeps them, the recognizer drops them.
+typedef enum
+{
+    CAPTURE_OK = 0,            // Normalized: samples[] is valid
+    CAPTURE_TOO_SHORT = 1,     // Motion shorter than the minimum spell length
+    CAPTURE_ARC_TOO_SMALL = 2, // The normalizer refused it (tip moved too little, or degenerate)
+} CaptureStatus;
+
 typedef struct
 {
     int64_t timestamp_us;   // Capture completion timestamp (us since boot)
@@ -50,6 +81,17 @@ typedef struct
     float total_arc_rad;    // Total 2D angular path length traced by wand tip (rad)
     float rms_scale_rad;    // Shared isotropic RMS scale divisor applied (rad)
     GestureSample samples[INFERENCE_WINDOW_SAMPLES];
+
+    // The raw readings behind it: raw[0..raw_count) runs from RAW_PREROLL_MS
+    // before the trigger to the end of the capture. The normalizer was given
+    // raw[norm_start .. norm_start + norm_count) with onset hint onset_idx -
+    // norm_start; onset_idx is the first sample above the start threshold.
+    uint8_t status;         // CaptureStatus
+    uint16_t raw_count;
+    uint16_t norm_start;
+    uint16_t norm_count;
+    uint16_t onset_idx;
+    RawImuSample raw[RAW_CAPTURE_SAMPLES];
 } GestureWindow;
 
 // =========================================================================
@@ -65,7 +107,7 @@ typedef enum
     GESTURE_ARRESTO_MOMENTUM,   // Tall 'M'
     GESTURE_APARECIUM,          // Closed triangle
     GESTURE_EXPECTO_PATRONUM,   // CCW circle
-    GESTURE_WINGARDIUM_LEVIOSA, // Smooth S-wave + upward flick
+    GESTURE_WINGARDIUM_LEVIOSA, // Wave left to right, ending with a flick down
     GESTURE_EXPELLIARMUS,       // Crisp '┐' right-then-down corner
     GESTURE_RIDDIKULUS,         // Optional #9: horizontal flat trough
     GESTURE_MORSMORDE,          // Optional #10: vertical self-crossing teardrop loop

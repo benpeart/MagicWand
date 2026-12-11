@@ -1,0 +1,16 @@
+# Magic Wand data-collection server. HTTPS comes from your reverse proxy
+# (Nginx Proxy Manager): see README.md.
+services:
+  collector:
+    build: .
+    image: magicwand-collector
+    pull_policy: build             # Built here, never pulled (so "docker compose pull" skips it)
+    container_name: magicwand
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      COLLECTOR_TRUST_PROXY: "1"   # Behind the proxy: the client's address comes from X-Forwarded-For
+    ports:
+      - "${COLLECTOR_HOST_PORT:-8765}:8080"
+    volumes:
+      - ./data:/data

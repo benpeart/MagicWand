@@ -17,6 +17,7 @@
 #include "gesture_task.h"
 #include "inference_task.h"
 #include "ha_task.h"
+#include "collector_link.h"
 #include "wifi_capture_task.h"
 #include "ota_update.h"
 #include "usb_log.h"
@@ -153,6 +154,10 @@ extern "C" void app_main(void)
 
     // 4. Home Assistant: diagnostics, buttons and spell events, in both modes.
     ha_task_start();
+
+    // Data-collection server link (development builds with a server set in the
+    // portal; collector_link.h): captures and the raw stream over the internet.
+    collector_link_start();
 
     // 5. The one mode-specific task: the consumer of g_fusion_queue.
 #if WAND_CAPTURE_MODE

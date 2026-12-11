@@ -414,4 +414,39 @@ menu "Magic Wand Debug"
             builds (sdkconfig.defaults),
             off in retail builds (sdkconfig.retail).
 
+    config WAND_RAW_STREAM
+        bool "Raw IMU stream command (spell detector tuning)"
+        default n
+        help
+            Accepts the MQTT command "raw_stream <seconds>" (0 stops) on
+            wand/<id>/cmd: every IMU reading (100 Hz), with the spell
+            detector's state, is streamed to the capture server's address,
+            and the wand doesn't deep-sleep meanwhile (main/raw_stream.h).
+            tools/coach_detection.py records coached sessions with it and
+            tools/tune_detection.py tunes the detector on them. On in
+            development builds (sdkconfig.defaults), off in retail builds
+            (sdkconfig.retail).
+
+    config WAND_COLLECTOR
+        bool "Data-collection server link"
+        depends on WAND_RAW_STREAM
+        default n
+        help
+            When the setup portal has a data-collection server URL and token,
+            the wand keeps a TLS WebSocket open to it while awake
+            (main/collector_link.h, docs/data_collection.md): it sends its
+            captures and, while the server holds a session open, its raw IMU
+            stream there, over the internet, with no MQTT needed. With no URL,
+            captures go to the capture server on the local network as before.
+            On in development builds (sdkconfig.defaults), off in retail
+            builds (sdkconfig.retail).
+
+    config WAND_COLLECTOR_URL
+        string "Default data-collection server URL"
+        depends on WAND_COLLECTOR
+        default ""
+        help
+            wss://<host>/wand, e.g. wss://wand.example.com/wand. The token is
+            only ever entered in the setup portal.
+
 endmenu

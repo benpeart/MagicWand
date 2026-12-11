@@ -278,6 +278,12 @@ static void inference_task(void *arg)
         if (xQueueReceive(g_fusion_queue, &win, portMAX_DELAY) != pdTRUE || win == NULL)
             continue;
 
+        if (win->status != CAPTURE_OK)
+        {
+            gesture_window_release(win); // Rejected: only the capture server wants these
+            continue;
+        }
+
         int64_t t_start = esp_timer_get_time();
         bool populated = populate_input_tensor(win);
         int64_t capture_ts = win->timestamp_us;
