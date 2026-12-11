@@ -1,0 +1,16 @@
+# Store text files with LF line endings, whatever wrote them: editors and
+# scripts on Windows often write CRLF, which would otherwise show up as every
+# line of a file changing. Git detects binary files itself.
+* text=auto eol=lf
+
+# Windows batch files need CRLF to run.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary formats: never converted or diffed as text.
+*.png binary
+*.jpg binary
+*.pdf binary
+*.docx binary
+*.tflite binary
+*.bin binary
