@@ -62,7 +62,9 @@ Nothing else is collected. Data stays on the organizer's home server. The admin 
 3. **Cast:** a distinct chime and "Cast *Lumos*!".
 4. **Result:** the person's cast is drawn next to the reference, in the same green-to-red style as the capture viewer, with a similarity hint ("very close", "a bit different", "doesn't look like Lumos").
    * The drawing comes from the wand's capture. If the wand didn't detect a cast within ~8 s, the app finds the motion in the stream itself, draws it, and notes "the wand missed this one". That is a labelled detector miss.
-5. **Judge:** **Good** (that's what I meant), **Not what I meant** (kept, labelled as a rejected attempt), or **Redo** (kept, the rep doesn't count).
+5. **Judge:** **Good** (that's what I meant), or, if it wasn't right, whose fault it was. Both mistakes are kept, and the rep doesn't count, so another try follows:
+   * **The wand messed up:** it started too early or too late, cut the cast off, or drew something the person didn't do. Labelled `wand_error`, for tuning the detector.
+   * **I messed up:** the wrong shape or the wrong spell. Labelled `my_error`, a real but failed attempt at the spell.
 
 ### 4.3 Buttons and keys
 Every action is a big on-screen button, usable by touch or mouse. Keys are on the side of the keyboard where the free hand is:
@@ -70,8 +72,8 @@ Every action is a big on-screen button, usable by touch or mouse. Keys are on th
 | Action | Casting right-handed (left hand free) | Casting left-handed (right hand free) |
 | --- | --- | --- |
 | Good / Continue | `D` or `Space` | `→` or `Enter` |
-| Redo | `A` | `←` |
-| Not what I meant | `S` | `↓` |
+| The wand messed up | `A` | `←` |
+| I messed up | `S` | `↓` |
 | Menu (skip this spell, stop and save, resume) | `Esc` | `Esc` |
 
 ### 4.4 Prompts
@@ -94,7 +96,7 @@ Per person, over 2–3 sessions of ~15 minutes (about 40 minutes in all). Blocks
 
 With ~10 people this gives about 100 casts of each spell. Extra reps or extra participants can be added later.
 
-Detector misses, false triggers and "not what I meant" attempts are not separate tasks: they are labelled automatically from the timeline.
+Detector misses, false triggers and failed attempts are not separate tasks: they are labelled automatically from the timeline.
 
 ## 6. Spell References
 
@@ -154,7 +156,7 @@ Events carry the server time and, mapped through `stream_index.jsonl`, the wand 
 | `wand_state` | detector state changes (armed, active, ...), from the stream |
 | `capture` | capture file, status, wand time |
 | `pc_detection` | the motion the app found when the wand missed it |
-| `judgement` | good, not_meant, redo; rep number; similarity score |
+| `judgement` | good, wand_error, my_error (or wand_rejected, with its status, when the wand blinks red: too short, too small, or cut off by the time limit); rep number; similarity score |
 | `reward` | points, badge |
 | `menu` | skip, stop, resume |
 
@@ -167,7 +169,8 @@ Stream and event files are append-only. A crash loses at most the last second.
 1. **Training set:**
    * **Positives:** casts judged *Good* in spell steps, labelled with the spell.
    * **Negatives:** every motion the detector triggers on in handling, pointing, non-spell, still and walk steps (hard negatives), plus the non-spell tasks.
-   * **Kept apart:** *Not what I meant* attempts are labelled as rejected attempts at their spell, for measuring how forgiving the model is. They are never trained as negatives, which would teach the model to refuse sloppy but intended casts.
+   * **Kept apart:** *I messed up* attempts are labelled as failed attempts at their spell, for measuring how forgiving the model is. They are never trained as negatives, which would teach the model to refuse sloppy but intended casts.
+   * **For the detector only:** *The wand messed up* captures mark mistimed detections. The person's real attempt is in the stream around them, so they go to detector tuning (item 2), not to training.
 
    Cast boundaries come from the wand's capture, or from the Python detector replaying the stream with the current settings. Features come from the PC normalizer. Output: the format `training/training_script.py` reads.
 2. **Detector tuning sessions** for `tools/tune_detection.py`: every step with its expected outcome (a spell, or nothing).

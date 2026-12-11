@@ -163,6 +163,10 @@ async def index_page(request: web.Request):
     return web.FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-store"})
 
 
+async def console_page(request: web.Request):
+    return web.FileResponse(STATIC / "console.html", headers={"Cache-Control": "no-store"})
+
+
 async def admin_page(request: web.Request):
     return web.FileResponse(STATIC / "admin.html", headers={"Cache-Control": "no-store"})
 
@@ -353,6 +357,7 @@ def make_app(data_dir: Path, password: str, admin_password: str, wand_token: str
     app.router.add_get("/logout", logout)
     app.router.add_get("/healthz", healthz)
     app.router.add_get("/", index_page)
+    app.router.add_get("/console", console_page)
     app.router.add_get("/admin", admin_page)
     app.router.add_get("/api/me", api_me)
     app.router.add_get("/api/people", api_people)

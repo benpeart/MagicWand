@@ -44,6 +44,7 @@ class WandConn:
         self.status: dict = hello.get("status") or {}
         self.connected_at = time.time()
         self.state: int | None = None
+        self.stability: int | None = None  # BNO08x stability classifier: 1 = on a table, 2 stationary, 4 motion
         self.energy = 0.0
         self.streaming = False
         self.last_live = 0.0
@@ -56,6 +57,7 @@ class WandConn:
             "status": self.status,
             "state": STATE_NAMES.get(self.state) if self.state is not None else None,
             "energy": round(self.energy, 3),
+            "stability": self.stability,
             "streaming": self.streaming,
         }
 
@@ -249,6 +251,7 @@ class Hub:
         for rec in RECORD.iter_unpack(data[:usable]):
             t_us, now_us = rec[0], rec[1]
             energy, state = rec[12], rec[16]
+            wand.stability = rec[14]
             last_now_us = now_us
             if live:
                 # Counted per session, so a gap across a wand reconnect counts too. A wand
@@ -311,6 +314,7 @@ class Hub:
         info = {
             "file": name,
             "status": msg.get("status"),
+            "cut_off": bool(msg.get("cut_off")),  # hit the wand's time limit: the end may be missing
             "duration_ms": msg.get("duration_ms"),
             "t0_us": t0,
             "t_end_us": t0 + (raw[-1][0] if raw else 0),
