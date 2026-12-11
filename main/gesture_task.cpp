@@ -76,7 +76,7 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 // down, so a brief voltage dip under Wi-Fi load is not enough.
 #define BATTERY_CHECK_PERIOD_US (60LL * 1000000LL)
 #define BATTERY_LOW_READINGS    2
-#define LOW_BATTERY_NOTICE_MS   1000 // Low-battery LED blink before shutting down
+#define LOW_BATTERY_NOTICE_MS   1000 // Red blinks before a low-battery shutdown
 
 // =========================================================================
 // Latest BNO08x Reports
@@ -367,13 +367,13 @@ static void run_guided_calibration(void)
             {
             case CAL_EVT_POSE_CAPTURED:
                 ESP_LOGI(TAG, "Calibration pose %u captured", (unsigned)guide.pose_count);
-                led_status_flash(WAND_LED_SPELL_OK, 250);
+                led_status_flash(WAND_LED_SUCCESS, 250);
                 haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS);
                 break;
             case CAL_EVT_POSES_DONE:
                 ESP_LOGI(TAG, "Calibration poses done; lay the wand flat and still");
                 led_status_set_overlay(WAND_LED_CALIBRATING_REST); // Steady purple after the flash
-                led_status_flash(WAND_LED_SPELL_OK, 600);
+                led_status_flash(WAND_LED_SUCCESS, 600);
                 haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS * 3);
                 break;
             default:
@@ -405,7 +405,7 @@ static void run_guided_calibration(void)
     disable_dynamic_calibration();
 
     led_status_set_overlay(WAND_LED_OFF);
-    led_status_flash(result == WAND_CAL_OK ? WAND_LED_SPELL_OK : WAND_LED_SPELL_REJECT, 800);
+    led_status_flash(result == WAND_CAL_OK ? WAND_LED_SUCCESS : WAND_LED_ERROR, 800);
     if (result == WAND_CAL_OK)
         haptic_pulse(CONFIG_WAND_HAPTIC_PULSE_MS * 3);
     wand_stats_set_calibration(result, final_accuracy);
@@ -573,7 +573,7 @@ static void enter_low_battery_shutdown(bool imu_running)
 
     // Tell whoever is holding it, then stop networking (both are no-ops at boot,
     // before Wi-Fi and Home Assistant have started).
-    led_status_flash(WAND_LED_LOW_BATTERY, LOW_BATTERY_NOTICE_MS);
+    led_status_flash(WAND_LED_ERROR, LOW_BATTERY_NOTICE_MS);
     vTaskDelay(pdMS_TO_TICKS(LOW_BATTERY_NOTICE_MS));
     ha_task_prepare_sleep(pdMS_TO_TICKS(1500));
     wand_stats_flush(); // The wake counter (kept in RAM while awake)
@@ -613,9 +613,11 @@ static void enter_low_battery_shutdown(bool imu_running)
 // Sends one capture downstream: the raw readings from RAW_PREROLL_MS before the
 // trigger to now, and (unless too_short) the normalized spell. Rejected
 // captures go too, marked: the capture server keeps them, the recognizer
-// drops them.
+// drops them. Every rejected capture flashes red here, so each spell attempt
+// ends with green or red. cut_off: the spell hit the time (or buffer) limit,
+// so its end may be missing.
 static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int64_t gesture_start_ts,
-                                     bool too_short)
+                                     bool too_short, bool cut_off)
 {
     // What the normalizer gets: PRE_TRIGGER_SAMPLES before the trigger to now.
     int norm_count = PRE_TRIGGER_SAMPLES + samples_since_trigger + 1;
@@ -632,8 +634,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     if (!win)
     {
         ESP_LOGW(TAG, "No free GestureWindow slots (downstream busy); dropping capture");
-        if (!too_short)
-            led_status_flash(WAND_LED_SPELL_REJECT, 450);
+        led_status_flash(WAND_LED_ERROR, 450);
         return;
     }
 
@@ -649,6 +650,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     win->norm_count = (uint16_t)norm_count;
     win->onset_idx = (uint16_t)onset;
     win->timestamp_us = now;
+    win->cut_off = cut_off ? 1 : 0;
     win->duration_ms = 0;
     win->total_arc_rad = 0.0f;
     win->rms_scale_rad = 0.0f;
@@ -658,6 +660,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     if (too_short)
     {
         win->status = CAPTURE_TOO_SHORT;
+        led_status_flash(WAND_LED_ERROR, 450);
     }
     else
     {
@@ -676,7 +679,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     {
         ESP_LOGI(TAG, "Gesture rejected by normalizer (arc < %.2f rad or degenerate, raw=%d)",
                  MIN_GESTURE_ARC_RAD, norm_count);
-        led_status_flash(WAND_LED_SPELL_REJECT, 450);
+        led_status_flash(WAND_LED_ERROR, 450);
         wand_stats_spell_rejected();
     }
 
@@ -756,6 +759,7 @@ static void gesture_task(void *arg)
         {
             next_battery_check_ts = loop_ts + BATTERY_CHECK_PERIOD_US;
             low_battery_readings = battery_guard_is_critical() ? low_battery_readings + 1 : 0;
+            led_status_set_low_battery(battery_guard_is_low());
             if (low_battery_readings >= BATTERY_LOW_READINGS && state != GestureState::ACTIVE &&
                 state != GestureState::COMPLETING && !ota_update_blocks_sleep())
             {
@@ -1027,7 +1031,7 @@ static void gesture_task(void *arg)
                 {
                     ESP_LOGI(TAG, "Gesture rejected: too short (active=%u ms < %d ms)",
                              (unsigned)active_ms, MIN_GESTURE_MS);
-                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, true);
+                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, true, false);
                     state = GestureState::IDLE;
                     wifi_mgr_set_app_busy(false);
                     led_status_set(WAND_LED_ARMED);
@@ -1035,7 +1039,7 @@ static void gesture_task(void *arg)
                 else if (stillness_exceeded)
                 {
                     // The pause that ended this spell also arms the next one.
-                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false);
+                    process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false, false);
                     wifi_mgr_set_app_busy(false);
                     state = GestureState::IDLE;
                     led_status_set(WAND_LED_ARMED);
@@ -1058,11 +1062,11 @@ static void gesture_task(void *arg)
 
             if (now >= gesture_complete_deadline || buffer_full)
             {
-                process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false);
+                process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false, true);
                 wifi_mgr_set_app_busy(false);
                 state = GestureState::COOLDOWN;
                 cooldown_still_start_ts = 0;
-                led_status_set(WAND_LED_ARMED);
+                led_status_set(WAND_LED_WAKING); // Not ready until it has been held still
             }
             break;
         }
@@ -1077,6 +1081,7 @@ static void gesture_task(void *arg)
                 {
                     ESP_LOGD(TAG, "COOLDOWN -> IDLE");
                     state = GestureState::IDLE;
+                    led_status_set(WAND_LED_ARMED);
                 }
             }
             else
@@ -1185,6 +1190,7 @@ void gesture_task_start(void)
     // Wi-Fi starts. Checked even without an IMU, so the cell is still protected.
     if (battery_guard_is_critical())
         enter_low_battery_shutdown(imu_ok);
+    led_status_set_low_battery(battery_guard_is_low()); // The "not ready" yellow blinks
 
     if (!imu_ok)
     {

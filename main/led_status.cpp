@@ -59,7 +59,7 @@ static const char *TAG = "led_status";
 #define LED_TICK_MS       30
 
 // Three layers of state, highest priority first: a short-lived "flash"
-// notification (spell OK/rejected, low battery) that expires on its own; an
+// notification (success/error) that expires on its own; an
 // "overlay" for a long-running mode owned by another module (setup portal open,
 // IMU calibrating) that shows until cleared; and the persistent "base" state
 // (what the gesture pipeline is doing). Separate layers let the Wi-Fi supervisor
@@ -71,6 +71,8 @@ static WandLedState s_base_state = WAND_LED_OFF;
 static WandLedState s_overlay_state = WAND_LED_OFF;
 static WandLedState s_flash_state = WAND_LED_OFF;
 static int64_t s_flash_until_us = 0;
+// Battery low: WAND_LED_WAKING blinks instead of glowing steadily.
+static bool s_low_battery = false;
 // Once set (just before deep sleep) the LEDs must stay off: later state requests
 // from other tasks are ignored so they can't re-light or re-power the driver.
 static volatile bool s_powered_off = false;
@@ -621,18 +623,23 @@ static bool is_animated_state(WandLedState st)
     {
     case WAND_LED_OFF:
     case WAND_LED_ARMED:
-    case WAND_LED_SPELL_OK:
+    case WAND_LED_ACTIVE:
+    case WAND_LED_SUCCESS:
     case WAND_LED_CALIBRATING_REST:
         return false;
+    case WAND_LED_WAKING:
+        return s_low_battery;
     default:
         return true;
     }
 }
 
 // The single definition of what each wand state looks like, shared by every
-// backend (phase_ms = time since the state began, for animations). Brightness
-// levels are deliberately modest: the LEDs are a large share of the awake
-// battery budget, and the dim ARMED glow is on for most of the time in hand.
+// backend (phase_ms = time since the state began, for animations). Everyday
+// states use traffic-light colors: yellow = wait, green = ready / it worked,
+// red = it didn't work, white = recording. Brightness levels are deliberately
+// modest: the LEDs are a large share of the awake battery budget, and the dim
+// ARMED glow is on for most of the time in hand.
 static void render_state(WandLedState st, uint32_t phase_ms)
 {
     // Smooth 0..1 sine wave helpers
@@ -646,34 +653,33 @@ static void render_state(WandLedState st, uint32_t phase_ms)
         break;
 
     case WAND_LED_WAKING:
-    {
-        uint8_t v = (uint8_t)(10 + (int)(25.0f * pulse_fast));
-        hw_set_rgb(v, (uint8_t)(v * 0.65f), (uint8_t)(v * 0.25f)); // Soft warm glow
+        // Dim yellow: wait. Low battery: blinking (on first, so even a quick
+        // settle shows at least one blink).
+        if (s_low_battery && (phase_ms % 500u) >= 250u)
+            hw_set_rgb(0, 0, 0);
+        else
+            hw_set_rgb(s_low_battery ? 70 : 28, s_low_battery ? 45 : 18, 0);
         break;
-    }
 
     case WAND_LED_ARMED:
-        // Dim steady warm-white glow (~8% brightness) to save battery
-        hw_set_rgb(18, 16, 12);
+        // Dim steady green: ready (~8% brightness, to save battery)
+        hw_set_rgb(0, 22, 3);
         break;
 
     case WAND_LED_ACTIVE:
-    {
-        uint8_t b = (uint8_t)(45 + (int)(160.0f * pulse_fast));
-        hw_set_rgb((uint8_t)(b * 0.4f), (uint8_t)(b * 0.85f), b); // Brightening cyan-white
-        break;
-    }
-
-    case WAND_LED_SPELL_OK:
-        hw_set_rgb(40, 220, 255); // Crisp magical cyan-white flash
+        hw_set_rgb(150, 150, 140); // Steady bright white: recording
         break;
 
-    case WAND_LED_SPELL_REJECT:
+    case WAND_LED_SUCCESS:
+        hw_set_rgb(0, 255, 40); // One bright green flash
+        break;
+
+    case WAND_LED_ERROR:
     {
-        // Two quick dim amber blinks
+        // Two quick red blinks
         uint32_t slot = (phase_ms / 110u) % 4u;
         if (slot == 0 || slot == 2)
-            hw_set_rgb(120, 45, 0);
+            hw_set_rgb(200, 0, 0);
         else
             hw_set_rgb(0, 0, 0);
         break;
@@ -689,24 +695,14 @@ static void render_state(WandLedState st, uint32_t phase_ms)
     case WAND_LED_CALIBRATING:
     {
         uint8_t v = (uint8_t)(20 + (int)(150.0f * pulse_fast));
-        hw_set_rgb(v, 0, v); // Magenta pulse
+        hw_set_rgb(v, 0, v); // Purple pulse
         break;
     }
 
     case WAND_LED_CALIBRATING_REST:
-        // Same magenta, but steady: the pulse stopping is the cue to put it down
+        // Same purple, but steady: the pulse stopping is the cue to put it down
         hw_set_rgb(120, 0, 120);
         break;
-
-    case WAND_LED_LOW_BATTERY:
-    {
-        uint32_t slot = (phase_ms / 140u) % 4u;
-        if (slot == 0 || slot == 2)
-            hw_set_rgb(180, 0, 0);
-        else
-            hw_set_rgb(0, 0, 0);
-        break;
-    }
     }
 }
 
@@ -718,6 +714,7 @@ static void led_status_task(void *arg)
 {
     uint32_t phase_ms = 0;
     WandLedState prev = (WandLedState)-1;
+    bool prev_low = false;
 
     for (;;)
     {
@@ -738,10 +735,11 @@ static void led_status_task(void *arg)
         bool powered_off = s_powered_off;
         if (!powered_off)
         {
-            if (active != prev)
+            if (active != prev || s_low_battery != prev_low)
             {
                 phase_ms = 0;
                 prev = active;
+                prev_low = s_low_battery;
                 render_state(active, phase_ms);
             }
             else if (is_animated_state(active))
@@ -751,7 +749,7 @@ static void led_status_task(void *arg)
         }
         xSemaphoreGive(s_led_lock);
 
-        // Event-driven sleep during static states (OFF / ARMED / SPELL_OK) so Core 0
+        // Event-driven sleep during static states (OFF / ARMED / ACTIVE / SUCCESS) so Core 0
         // enters Auto Light-Sleep without 33 Hz LED timer wakeups.
         TickType_t wait_ticks;
         if (is_animated_state(active))
@@ -831,6 +829,20 @@ void led_status_set(WandLedState state)
     xSemaphoreGive(s_led_lock);
 
     if (s_led_task_hdl)
+        xTaskNotifyGive(s_led_task_hdl);
+}
+
+void led_status_set_low_battery(bool low)
+{
+    if (!s_led_lock || s_powered_off)
+        return;
+
+    xSemaphoreTake(s_led_lock, portMAX_DELAY);
+    const bool changed = (s_low_battery != low);
+    s_low_battery = low;
+    xSemaphoreGive(s_led_lock);
+
+    if (changed && s_led_task_hdl)
         xTaskNotifyGive(s_led_task_hdl);
 }
 

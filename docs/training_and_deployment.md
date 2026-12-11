@@ -10,7 +10,7 @@ This guide covers the complete lifecycle: capturing a clean dataset, training an
 Training data is expensive to collect, so each capture keeps everything needed to reuse it after the firmware changes. A capture is one JSON file (format 2):
 
 * **Raw IMU readings** from 1 s before the trigger to the end of the spell, at 100 Hz: the BNO08x's sample time, linear acceleration, calibrated gyro, game rotation vector, its accuracy, the stability class and the report sequence number (a gap means a lost report).
-* **The wand's result:** `status` (`ok`, `too_short`, `arc_too_small`), the 64×4 normalized spell, duration, arc and scale, and which raw readings the normalizer was given (`norm_start`, `norm_count`, `onset_idx`).
+* **The wand's result:** `status` (`ok`, `too_short`, `arc_too_small`), `cut_off` (the spell hit the 3 s limit, so its end may be missing; the LED blinks red), the 64×4 normalized spell, duration, arc and scale, and which raw readings the normalizer was given (`norm_start`, `norm_count`, `onset_idx`).
 * **Identity and settings:** firmware version and ELF SHA-256, device ID, the IMU's part number, firmware version and calibration result, and every segmentation and normalizer setting.
 * **Added by the capture server:** label, subject, casting hand, session, notes, time and the repository's git revision.
 

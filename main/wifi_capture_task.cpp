@@ -268,9 +268,9 @@ static bool transmit_window(const GestureWindow *win, const char *host, uint16_t
                s_imu_ids[0] ? s_imu_ids : "null", wand_stats_cal_result_str(stats.cal_result),
                (unsigned)stats.cal_accuracy);
     out_printf(&o, "\"settings\":{%s},", settings);
-    out_printf(&o, "\"status\":\"%s\",\"duration_ms\":%lu,\"total_arc_rad\":%.5f,\"rms_scale_rad\":%.5f,",
-               status_str(win->status), (unsigned long)win->duration_ms, (double)win->total_arc_rad,
-               (double)win->rms_scale_rad);
+    out_printf(&o, "\"status\":\"%s\",\"cut_off\":%s,\"duration_ms\":%lu,\"total_arc_rad\":%.5f,\"rms_scale_rad\":%.5f,",
+               status_str(win->status), win->cut_off ? "true" : "false", (unsigned long)win->duration_ms,
+               (double)win->total_arc_rad, (double)win->rms_scale_rad);
 
     if (win->status == CAPTURE_OK)
     {
@@ -331,21 +331,25 @@ static void wifi_capture_task(void *arg)
         if (xQueueReceive(g_fusion_queue, &win, portMAX_DELAY) == pdTRUE && win != NULL)
         {
             const bool spell = win->status == CAPTURE_OK;
+            const bool cut_off = win->cut_off != 0;
             const unsigned raw_count = win->raw_count;
             bool ok = transmit_window(win, server_host, server_port);
             gesture_window_release(win);
 
-            // Rejected captures were already shown as rejected (or, too short, not at all).
+            // Rejected captures already flashed red in gesture_task. A spell cut off by
+            // the time limit is still sent (its readings are useful) but shows red: its
+            // end is missing, so it didn't work as cast.
             if (ok)
             {
-                ESP_LOGI(TAG, "Uploaded %s capture (%u raw readings) to %s", spell ? "spell" : "rejected",
+                ESP_LOGI(TAG, "Uploaded %s capture (%u raw readings) to %s",
+                         !spell ? "rejected" : cut_off ? "cut-off spell" : "spell",
                          raw_count, collector_link_enabled() ? "the data-collection server" : server_host);
                 if (spell)
-                    led_status_flash(WAND_LED_SPELL_OK, 400);
+                    led_status_flash(cut_off ? WAND_LED_ERROR : WAND_LED_SUCCESS, cut_off ? 450 : 400);
             }
             else if (spell)
             {
-                led_status_flash(WAND_LED_SPELL_REJECT, 500);
+                led_status_flash(WAND_LED_ERROR, 450);
             }
         }
     }

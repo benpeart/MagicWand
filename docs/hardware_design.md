@@ -125,7 +125,7 @@ The `P0`/`P1` pull-down check (Mod M2) is done: **no pull-downs**. This wiring i
 * **OMGS3 onboard RGB LED (`CONFIG_WAND_LED_BACKEND_OMGS3_ONBOARD`).** The WS2812B-1515 addressable LED on the module, powered from `IO34` and driven from `IO35`, so there's nothing to wire. Select it in `idf.py menuconfig` → **Magic Wand Hardware** → **Status LED driver**.
   * **Power:** `IO34` powers the LED only while it shows a color. A powered WS2812 draws ≈ 0.5–1 mA even when dark (Section 4.6), so dark states and deep sleep cost nothing. While lit it doesn't model the custom PCB's LED power.
   * **Brightness:** `WAND_ONBOARD_LED_BRIGHTNESS` (default 50 %) scales every state color; the LED runs straight off a GPIO.
-  * **Color order:** the OMGS3 schematic and Unexpected Maker's Arduino helper use GRB (the default); their CircuitPython sample uses RGB. If warm colors (the amber "rejected" blink, the warm waking glow) look green, set `WAND_ONBOARD_LED_ORDER` to RGB.
+  * **Color order:** the OMGS3 schematic and Unexpected Maker's Arduino helper use GRB (the default); their CircuitPython sample uses RGB. If red or yellow (the "didn't work" blinks, the "wait" glow) look green, set `WAND_ONBOARD_LED_ORDER` to RGB.
   * **Light sleep:** a WS2812 holds its color with no signal, so the RMT runs only for the ≈ 30 µs it takes to send a color and Auto Light-Sleep is unaffected.
 * **No LED (`CONFIG_WAND_LED_BACKEND_NONE`).** The firmware tracks LED states but drives nothing. The default `LP5813` backend behaves the same on the prototype: it finds no chip, logs a warning and runs without LEDs.
 * **Later: one LED driven directly from a GPIO (to model power).** A plain LED and series resistor from a spare pin (`IO1`, `IO2` or `IO11`) to `GND`, lit when the pin is HIGH. At 3.3 V only red (Vf ≈ 2.0 V) gets reliable headroom; green and blue (Vf ≈ 3.0–3.3 V) would be dim or not light at all. The existing `CONFIG_WAND_LED_BACKEND_GPIO_PWM` backend can drive it with LEDC PWM (it still expects three pins, R/G/B).
@@ -414,18 +414,21 @@ The LP5813's four OUT pins are each a high-side scan switch *and* a constant-cur
 
 ## 6. LED Feedback & Firmware Configuration
 
+Everyday states use traffic-light colors so they're easy to remember: **yellow = wait, green = ready or it worked, red = it didn't work**, plus white while recording. Success and failure also differ in pattern (one long flash, two quick blinks), so they can be told apart without seeing red and green.
+
 | Wand State | LED Pattern | User Meaning |
 | :--- | :--- | :--- |
-| **Off (deep sleep)** | Off (`0 µA`) | Asleep; wakes when picked up |
-| **Waking / `SETTLING`** | Soft brief warm fade-in | Felt pickup; hold steady ~250 ms |
-| **Armed & Ready (`IDLE`)** | Dim steady warm-white (~8 % duty) | Ready to cast a spell |
-| **Casting (`ACTIVE`)** | Brightening cyan-white pulse | Actively recording spell motion |
-| **Spell Accepted & Sent** | Crisp bright cyan-white flash (500 ms) + haptic pulse | Home Assistant event dispatched |
-| **Rejected / Unknown** | Two quick dim amber blinks | Spell unrecognized; try again |
-| **Wi-Fi Provisioning AP** | Slow blue breathing | SoftAP captive portal active |
-| **BNO085 Calibration** | Magenta pulse | One-time accel + gyro DCD calibration: hold still in each pose |
-| **Calibration: lay it down** | Steady magenta | Poses done; lay the wand flat and untouched for 3 s |
-| **Low Battery ($\le 15\%$)** | Brief red double-flash on wake | Time to recharge |
+| **Off (deep sleep, or on a table)** | Off (`0 µA` asleep) | Asleep; wakes when picked up |
+| **Not ready (`SETTLING`, `COOLDOWN`)** | Dim steady yellow | Wait: hold it still (~250 ms). Also after a spell that hit the 3 s limit |
+| **Not ready, battery low ($\le$ `WAND_BATTERY_LOW_PCT`, 15 %)** | Blinking yellow | Wait, and charge the wand soon |
+| **Ready (`IDLE`)** | Dim steady green (~8 % duty) | Cast a spell |
+| **Recording (`ACTIVE`)** | Steady bright white | Recording; hold still to finish the spell |
+| **It worked** | One bright green flash + haptic pulse | Spell recognized and sent to Home Assistant (capture builds: sent to the capture server) |
+| **It didn't work** | Two quick red blinks | Too short, too small, cut off by the 3 s limit (capture builds), unrecognized, or couldn't be sent |
+| **Battery empty** | A few red blinks on wake, then dark | Low-battery shutdown (Section 7, Tier 3): charge it |
+| **Wi-Fi Provisioning AP** (setup) | Slow blue breathing | SoftAP captive portal active |
+| **BNO085 Calibration** (setup) | Purple pulse; green flash per pose | One-time accel + gyro DCD calibration: hold still in each pose |
+| **Calibration: lay it down** (setup) | Steady purple | Poses done; lay the wand flat and untouched for 3 s |
 
 All LEDs show the same color (`led_status_set()` writes every populated LED).
 
@@ -442,6 +445,7 @@ All LEDs show the same color (`led_status_set()` writes every populated LED).
 | `WAND_LP5813_I2C_ADDR` | `0x50` | `0x50`/`0x54`/`0x58`/`0x5C` for variants A/B/C/D |
 | `WAND_LP5813_LED_COUNT` | 4 | Populated RGB LEDs (= TCM scans); each is lit 1/N of the time |
 | `WAND_LP5813_BOOST_MV` | 4500 | LED supply; green/blue need up to ≈ 4.0 V at 20 mA plus ≈ 0.2 V headroom |
+| `WAND_BATTERY_LOW_PCT` | 15 | On battery at or below this charge, the yellow "not ready" light blinks instead of glowing steadily |
 | `WAND_BATTERY_SHUTDOWN_PCT` | 5 | Low-battery shutdown at or below this charge, on battery only (Section 7, Tier 3) |
 | `WAND_BATTERY_SHUTDOWN_MV` | 3300 | Also shut down below this cell voltage, in case the fuel gauge's estimate is off for the cell |
 | `WAND_BATTERY_CHECK_INTERVAL_MIN` | 60 | How often a sleeping wand wakes to check the battery; also the longest wait before a shut-down wand on USB power comes back on |
@@ -484,7 +488,7 @@ Target: **≈ 150–170 µA** (prototype after Mods M1/M3), **≈ 80–90 µA** 
 ### Tier 3: Low-Battery Shutdown
 On battery, when the fuel gauge reads **≤ `WAND_BATTERY_SHUTDOWN_PCT` (5 %)** or the cell is **below `WAND_BATTERY_SHUTDOWN_MV` (3.3 V)**, the wand shuts down instead of running the cell flat. It is checked at every boot or wake (before Wi-Fi starts), on every battery-check wake, and once a minute while awake (two low readings in a row, never mid-spell or during a firmware update).
 
-1. The LED gives the low-battery double blink for 1 s, then Wi-Fi stops and the LED, haptic motor and fuel gauge are powered down as in Tier 2.
+1. The LED blinks red for 1 s, then goes dark; Wi-Fi stops and the LED, haptic motor and fuel gauge are powered down as in Tier 2.
 2. The BNO goes into SH-2 sleep with **every sensor off**, including the wake sensor, so moving the wand doesn't wake it. Its pins are latched as in Tier 2.
 3. Only the battery-check timer wakes the ESP32-S3. The USB sense pin (`IO33`) is not an RTC GPIO and can't wake it, so each timer wake looks for USB power: none → straight back to sleep; USB connected → normal boot. Charging itself starts as soon as USB is connected, but the wand may take up to one check interval to come back on.
 

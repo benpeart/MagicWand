@@ -96,7 +96,7 @@ Verify these defaults in `sdkconfig.defaults` and `main/led_status.cpp` match yo
   * Default assumes the BNO085/BNO086 `+X` axis points toward the pommel (handle end), so the shaft-tip unit vector is `(-1, 0, 0)`. Update `WAND_SHAFT_AXIS_{X,Y,Z}` if mounted differently.
 * **Status LEDs & Haptic (`idf.py menuconfig` → Magic Wand Hardware, `main/Kconfig.projbuild`):**
   * **Custom PCB (default):** `WAND_LED_BACKEND_LP5813`: TI LP5813 on the OMGS3 I2C bus (`IO8`/`IO9`, addr `0x50`), `EN` on `IO1`, 1–4 common-anode RGB LEDs (`WAND_LP5813_LED_COUNT`), boost `WAND_LP5813_BOOST_MV` = 4500, per-color current/white balance `WAND_LP5813_DC_{RED,GREEN,BLUE}`. If the chip doesn't answer, the firmware logs a warning and runs without LEDs.
-  * **Prototype:** `WAND_LED_BACKEND_OMGS3_ONBOARD`: the OMGS3's own addressable LED, powered only while lit. `WAND_ONBOARD_LED_BRIGHTNESS` (default 50 %) and `WAND_ONBOARD_LED_ORDER` (GRB; switch to RGB if warm colors look green). `WAND_LED_BACKEND_NONE`, or the default LP5813 backend (which finds no chip and runs without LEDs), also work. See [Hardware Design §2.3](hardware_design.md#23-prototype-led-feedback--haptic-motor).
+  * **Prototype:** `WAND_LED_BACKEND_OMGS3_ONBOARD`: the OMGS3's own addressable LED, powered only while lit. `WAND_ONBOARD_LED_BRIGHTNESS` (default 50 %) and `WAND_ONBOARD_LED_ORDER` (GRB; switch to RGB if red or yellow look green). `WAND_LED_BACKEND_NONE`, or the default LP5813 backend (which finds no chip and runs without LEDs), also work. See [Hardware Design §2.3](hardware_design.md#23-prototype-led-feedback--haptic-motor).
   * **`WAND_LED_BACKEND_GPIO_PWM`:** plain LEDs on GPIOs driven by LEDC PWM, pins `WAND_LED_{R,G,B}_GPIO` (default `IO1`/`IO2`/`IO11`). Not used by the current prototype.
   * **Haptic motor:** `WAND_HAPTIC_GPIO` (default `IO7`, `-1` if not fitted) and `WAND_HAPTIC_PULSE_MS`.
   * Wiring and schematic: [Hardware Design & Power Guide](hardware_design.md) §2 (prototype) and §4 (custom PCB).
@@ -113,11 +113,11 @@ The BNO085's accelerometer and gyroscope are calibrated once, in the assembled w
 
 Either way, calibration starts only once the wand is **in your hand and held still**, never while it lies on the table.
 
-**Procedure** (LED: **magenta pulse** while collecting poses, **steady magenta** once it's time to put the wand down):
-1. Hold the wand still in one orientation for about 1 second. A short **cyan flash and a buzz** confirm the pose. Resting it against something is easier than holding it in the air.
-2. Turn the wand to a clearly different orientation (at least 45° away: tip up, tip down, flat, rolled 90°, rolled 180°) and hold it still again. Repeat until **4 poses** are confirmed. On the 4th, a longer flash and buzz mean all poses are done, and the LED stops pulsing and stays **steady magenta**. No more pose flashes come after this.
+**Procedure** (LED: **purple pulse** while collecting poses, **steady purple** once it's time to put the wand down):
+1. Hold the wand still in one orientation for about 1 second. A short **green flash and a buzz** confirm the pose. Resting it against something is easier than holding it in the air.
+2. Turn the wand to a clearly different orientation (at least 45° away: tip up, tip down, flat, rolled 90°, rolled 180°) and hold it still again. Repeat until **4 poses** are confirmed. On the 4th, a longer flash and buzz mean all poses are done, and the LED stops pulsing and stays **steady purple**. No more pose flashes come after this.
 3. **Lay the wand flat on a table** and leave it untouched for about 3 seconds.
-4. Result: a cyan flash and a long buzz mean the calibration was saved. A double amber blink means it failed, and the previous calibration is kept.
+4. Result: a green flash and a long buzz mean the calibration was saved. Two red blinks mean it failed, and the previous calibration is kept.
 
 The whole procedure must finish within 2 minutes. Calibration only counts as successful when all poses and the rest were done **and** the sensor reports at least medium accuracy. The sensor's accuracy flag alone isn't trusted, because it can already read "medium" from an earlier calibration.
 

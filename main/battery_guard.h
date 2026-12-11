@@ -35,6 +35,11 @@ void battery_guard_early_boot(void);
 // the shutdown level. False on USB power or without a fuel gauge.
 bool battery_guard_is_critical(void);
 
+// True when running on battery and the charge is at or below
+// CONFIG_WAND_BATTERY_LOW_PCT: time to charge soon (the "not ready" yellow
+// light blinks). False on USB power or without a fuel gauge.
+bool battery_guard_is_low(void);
+
 // Records which deep sleep is starting and arms the battery-check timer. Call
 // immediately before esp_deep_sleep_start().
 void battery_guard_arm(battery_guard_sleep_t kind);

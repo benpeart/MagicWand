@@ -35,6 +35,14 @@ bool battery_guard_is_critical(void)
     return low_pct || low_mv;
 }
 
+bool battery_guard_is_low(void)
+{
+    if (battery_fg_is_vbus_present())
+        return false;
+    const int pct = battery_fg_read_percent();
+    return pct >= 0 && pct <= CONFIG_WAND_BATTERY_LOW_PCT;
+}
+
 void battery_guard_arm(battery_guard_sleep_t kind)
 {
     s_kind = (uint8_t)kind;

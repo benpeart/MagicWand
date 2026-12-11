@@ -80,7 +80,6 @@ static char s_topic_power[TOPIC_MAX];
 #define USB_POLL_BATTERY_MS      (60 * 1000)
 // Bursts of Wi-Fi events (a roam, a repair) collapse into one diagnostics publish.
 #define DIAG_MIN_INTERVAL_MS     2000
-#define LOW_BATTERY_THRESH_PCT   15
 
 #define HA_NVS_NAMESPACE         "wand_ha"
 #define HA_NVS_DISC_HASH         "disc_hash"
@@ -378,8 +377,6 @@ static int publish_battery(void)
     if (msg_id > 0)
         s_last_qos1_msg_id = msg_id;
 
-    if (battery <= LOW_BATTERY_THRESH_PCT && !battery_fg_is_vbus_present())
-        led_status_flash(WAND_LED_LOW_BATTERY, 900);
     return msg_id;
 }
 
@@ -481,7 +478,7 @@ static int ha_send_gesture(const GestureEvent *ev)
     {
         ESP_LOGW(TAG, "MQTT offline; unable to dispatch spell '%s'",
                  gesture_type_to_string(ev->gesture));
-        led_status_flash(WAND_LED_SPELL_REJECT, 500);
+        led_status_flash(WAND_LED_ERROR, 450);
         return -1;
     }
 
@@ -511,14 +508,14 @@ static int ha_send_gesture(const GestureEvent *ev)
             s_last_qos1_msg_id = msg_id;
         ESP_LOGI(TAG, "Dispatched HA spell event: %s (conf=%.2f, margin=%.2f)",
                  spell_name, ev->confidence, ev->margin);
-        led_status_flash(WAND_LED_SPELL_OK, 500);
+        led_status_flash(WAND_LED_SUCCESS, 500);
         haptic_pulse(0); // CONFIG_WAND_HAPTIC_PULSE_MS
         wand_stats_spell_cast();
     }
     else
     {
         ESP_LOGW(TAG, "Failed to publish spell event '%s'", spell_name);
-        led_status_flash(WAND_LED_SPELL_REJECT, 500);
+        led_status_flash(WAND_LED_ERROR, 450);
     }
     return msg_id;
 }

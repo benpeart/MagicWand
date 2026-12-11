@@ -98,7 +98,7 @@ menu "Magic Wand Hardware"
             help
                 The OMGS3 schematic and Unexpected Maker's Arduino helper use a
                 WS2812B-1515 with the standard GRB order; their CircuitPython sample
-                uses RGB. If warm colors (such as the amber "rejected" blink)
+                uses RGB. If red or yellow (such as the red "didn't work" blinks)
                 look green, switch to RGB.
 
             config WAND_ONBOARD_LED_ORDER_GRB
@@ -208,6 +208,15 @@ menu "Magic Wand Hardware"
         default 40
 
     menu "Low-battery shutdown"
+        config WAND_BATTERY_LOW_PCT
+            int "Warn at or below this charge (%)"
+            range 0 100
+            default 15
+            help
+                On battery, at this charge or less the yellow "not ready yet"
+                light blinks instead of glowing steadily, so whoever picks the
+                wand up knows it needs charging soon.
+
         config WAND_BATTERY_SHUTDOWN_PCT
             int "Shut down at or below this charge (%)"
             range 0 50

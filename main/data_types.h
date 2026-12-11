@@ -87,6 +87,7 @@ typedef struct
     // raw[norm_start .. norm_start + norm_count) with onset hint onset_idx -
     // norm_start; onset_idx is the first sample above the start threshold.
     uint8_t status;         // CaptureStatus
+    uint8_t cut_off;        // 1: hit MAX_GESTURE_MS (or the buffer limit), so the spell's end may be missing
     uint16_t raw_count;
     uint16_t norm_start;
     uint16_t norm_count;

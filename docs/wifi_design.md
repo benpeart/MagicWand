@@ -271,7 +271,7 @@ The wand sleeps most of the time, so diagnostics are published as **one retained
 
 | Button | Effect |
 | :--- | :--- |
-| Calibrate IMU | Starts the guided BNO08x calibration as soon as the wand is held still in the hand (magenta LED). Procedure: [setup_and_configuration.md](setup_and_configuration.md). The result is published as the *IMU calibration* diagnostic |
+| Calibrate IMU | Starts the guided BNO08x calibration as soon as the wand is held still in the hand (purple LED). Procedure: [setup_and_configuration.md](setup_and_configuration.md). The result is published as the *IMU calibration* diagnostic |
 | Start Wi-Fi setup | Opens the setup portal (§9) while still connected, to move the wand to a new network |
 
 ## 12. API

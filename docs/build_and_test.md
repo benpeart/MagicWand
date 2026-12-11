@@ -160,7 +160,7 @@ Before recording your dataset, verify that your physical BNO085 mounting axis an
    ```bash
    python data/wifi_capture_gestures.py --verify-only
    ```
-4. Pick up the wand, pause ~250 ms until the LED glows steady (armed), and cast a few spells. Each cast immediately plots on screen:
+4. Pick up the wand, pause ~250 ms until the LED turns dim green (ready), and cast a few spells. Each cast immediately plots on screen:
    * **Left plot:** 2D caster-facing plane (`x_norm` vs. `z_norm`) colored **green (start) → red (end)** with `(dx, dz)` directional arrows.
    * **Right plot:** The exact `[64 x 4]` normalized channels fed to TFLite.
 
