@@ -11,6 +11,7 @@ Developer scripts in this folder, one page each. Run them from the repository ro
 | [build_retail.ps1](build_retail.md) | Builds the retail firmware into `build-retail/` | [Build & Test §2](../docs/build_and_test.md#retail-build) |
 | [deploy_collector.ps1](deploy_collector.md) | Copies the data-collection server to the home server and restarts it | [collector/README.md](../collector/README.md) |
 | [boot_timing.py](boot_timing.md) | Measures how long the wand takes to wake, over many sleep cycles | [Build & Test §2](../docs/build_and_test.md#measuring-wake-time) |
+| [wake_trace.py](boot_timing.md) | Shows the IMU readings of the first 5 s after a pickup | [Build & Test §2](../docs/build_and_test.md#measuring-wake-time) |
 | [power_log.py](power_log.md) | Works out the battery drain in each state from the fuel gauge | [Build & Test §2](../docs/build_and_test.md#measuring-battery-drain) |
 
 Training itself is in [training/](../training/) ([Training & Deployment Part B](../docs/training_and_deployment.md#part-b-training--exporting-the-int8-model)).

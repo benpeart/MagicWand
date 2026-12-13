@@ -133,6 +133,15 @@ CONFIG_ESP_WIFI_11R_SUPPORT=y
 CONFIG_LWIP_DHCP_RESTORE_LAST_IP=y
 CONFIG_LWIP_DHCP_DOES_NOT_CHECK_OFFERED_IP=y
 
+# Networking stays on core 0, with Wi-Fi: core 1 is for the IMU and the spell
+# detector. Unpinned, the network stack (priority 18) and the MQTT client (5)
+# could run there above them, and while the collector link's TLS handshake ran
+# after a wake the wand lost IMU readings for over a second.
+# (The collector link's task is pinned in collector_link.cpp.)
+CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y
+CONFIG_MQTT_TASK_CORE_SELECTION_ENABLED=y
+CONFIG_MQTT_USE_CORE_0=y
+
 # IPv4 only: nothing uses IPv6, and its multicast traffic wakes the radio.
 CONFIG_LWIP_IPV6=n
 

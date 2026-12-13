@@ -9,12 +9,14 @@
 #include <driver/gpio.h>
 #include <driver/rtc_io.h>
 #include <math.h>
+#include <string.h>
 #include <inttypes.h>
 #include "sdkconfig.h"
 #include "bno08x_sh2.h"
 #include "queues.h"
 #include "data_types.h"
 #include "gesture_normalize.h"
+#include "wake_trace.h"
 #include "gesture_task.h"
 #include "led_status.h"
 #include "haptic.h"
@@ -765,6 +767,16 @@ static void gesture_task(void *arg)
     int64_t gesture_complete_deadline = 0;
     int64_t on_table_since_ts = 0;
     int64_t armable_still_start_ts = 0; // boot profile: settle timing that ignores ON_TABLE
+    // The motion energy's two parts, smoothed alike. After a wake by motion the
+    // linear acceleration is wrong until the BNO085's gravity estimate has
+    // caught up with the pickup (1-4 m/s^2 for seconds with the hand still), so
+    // until it has once settled, the detector (arming included) judges motion
+    // by the rotation part alone.
+    float smoothed_accel_part = 0.0f, smoothed_gyro_part = 0.0f;
+    bool accel_trusted = strcmp(boot_profile_cause(), "motion") != 0;
+    int64_t accel_settle_ts = 0;
+    // Boot profile: when each part alone first stayed still (0 = not still, -1 = marked).
+    int64_t bp_accel_still_ts = 0, bp_gyro_still_ts = 0;
     bool first_report = true;
     float smoothed_motion_energy = 0.0f;
     float still_pitch_deg = 0.0f; // Pitch at the last still reading: where a motion began
@@ -780,6 +792,7 @@ static void gesture_task(void *arg)
     int low_battery_readings = 0;
 
     led_status_set(WAND_LED_WAKING);
+    wake_trace_begin();
 
     for (;;)
     {
@@ -888,6 +901,8 @@ static void gesture_task(void *arg)
         s.qz = game_rv.k;
 
         ring_push_sample(&s);
+        if (wake_trace_add(&s, static_cast<uint8_t>(state)))
+            ha_task_notify_diag_changed(); // ha_task sends the trace
 
         // Writing a firmware update to flash stalls the IMU readings, and what
         // does come through looks like motion: an untouched wand would arm and
@@ -909,6 +924,11 @@ static void gesture_task(void *arg)
 
         // Track BNO085 stability classifier for pickup gating and ON_TABLE deep sleep
         const ImuStability stability = latest.stability;
+        if (stability != ImuStability::UNDEFINED)
+        {
+            boot_profile_mark(BP_STAB_FIRST);
+            boot_profile_set_first_class(imu_stability_str(stability));
+        }
         if (stability != last_stability)
         {
             ESP_LOGI(TAG, "Stability: %s -> %s",
@@ -949,8 +969,55 @@ static void gesture_task(void *arg)
         float raw_energy = compute_motion_energy(s.ax, s.ay, s.az, s.gx, s.gy, s.gz);
         smoothed_motion_energy = (1.0f - SMOOTH_ALPHA) * smoothed_motion_energy + SMOOTH_ALPHA * raw_energy;
 
-        const bool motion_above_start = (smoothed_motion_energy > MOVING_START_THRESH);
-        const bool motion_below_stop  = (smoothed_motion_energy < MOVING_STOP_THRESH);
+        {
+            const float a2 = s.ax * s.ax + s.ay * s.ay + s.az * s.az;
+            const float g2 = s.gx * s.gx + s.gy * s.gy + s.gz * s.gz;
+            const float a_part = (isfinite(a2) && a2 > 0.0f) ? sqrtf(a2) / MOTION_ACCEL_REF_MPS2 : 0.0f;
+            const float g_part = (isfinite(g2) && g2 > 0.0f) ? sqrtf(g2) / MOTION_GYRO_REF_RADPS : 0.0f;
+            smoothed_accel_part = (1.0f - SMOOTH_ALPHA) * smoothed_accel_part + SMOOTH_ALPHA * a_part;
+            smoothed_gyro_part = (1.0f - SMOOTH_ALPHA) * smoothed_gyro_part + SMOOTH_ALPHA * g_part;
+        }
+        if (!accel_trusted)
+        {
+            if (smoothed_accel_part >= MOVING_STOP_THRESH)
+                accel_settle_ts = 0;
+            else if (accel_settle_ts == 0)
+                accel_settle_ts = now;
+            else if ((now - accel_settle_ts) >= (int64_t)STILL_MS * 1000LL)
+            {
+                accel_trusted = true;
+                ESP_LOGI(TAG, "Linear acceleration settled after the wake: detector uses it again");
+            }
+        }
+        // What the detector judges motion by.
+        const float detect_energy = accel_trusted ? smoothed_motion_energy : smoothed_gyro_part;
+
+        // Boot profile: which part of the energy keeps a just-woken wand from
+        // counting as still, the rotation or the linear acceleration.
+        if (bp_accel_still_ts >= 0 || bp_gyro_still_ts >= 0)
+        {
+            struct { float e; int64_t *ts; bp_mark_t mark; } parts[] = {
+                {smoothed_accel_part, &bp_accel_still_ts, BP_ACCEL_STILL},
+                {smoothed_gyro_part, &bp_gyro_still_ts, BP_GYRO_STILL},
+            };
+            for (auto &p : parts)
+            {
+                if (*p.ts < 0)
+                    continue;
+                if (p.e >= MOVING_STOP_THRESH)
+                    *p.ts = 0;
+                else if (*p.ts == 0)
+                    *p.ts = now;
+                else if ((now - *p.ts) >= (int64_t)STILL_MS * 1000LL)
+                {
+                    boot_profile_mark(p.mark);
+                    *p.ts = -1; // done for this boot
+                }
+            }
+        }
+
+        const bool motion_above_start = (detect_energy > MOVING_START_THRESH);
+        const bool motion_below_stop  = (detect_energy < MOVING_STOP_THRESH);
 
         const float pitch_deg = compute_wand_pitch_deg(s.qw, s.qx, s.qy, s.qz);
         const bool ready_pitch = (pitch_deg >= READY_PITCH_MIN_DEG && pitch_deg <= READY_PITCH_MAX_DEG);
@@ -1039,13 +1106,13 @@ static void gesture_task(void *arg)
                 }
 
                 ESP_LOGI(TAG, "IDLE -> ACTIVE (energy=%.2f, pitch=%.1f deg, began at %.1f deg)",
-                         smoothed_motion_energy, pitch_deg, still_pitch_deg);
+                         detect_energy, pitch_deg, still_pitch_deg);
                 state = GestureState::ACTIVE;
                 wifi_mgr_set_app_busy(true); // Defer roaming scans until the spell is done
                 gesture_start_ts = now;
                 stillness_start_ts = 0;
                 samples_since_trigger = 0;
-                spell_peak_energy = smoothed_motion_energy;
+                spell_peak_energy = detect_energy;
                 led_status_set(WAND_LED_ACTIVE);
             }
             break;
@@ -1054,9 +1121,9 @@ static void gesture_task(void *arg)
         case GestureState::ACTIVE:
         {
             samples_since_trigger++;
-            spell_peak_energy = fmaxf(spell_peak_energy, smoothed_motion_energy);
+            spell_peak_energy = fmaxf(spell_peak_energy, detect_energy);
 
-            if (smoothed_motion_energy < fmaxf(MOVING_STOP_THRESH, STOP_REL * spell_peak_energy))
+            if (detect_energy < fmaxf(MOVING_STOP_THRESH, STOP_REL * spell_peak_energy))
             {
                 if (stillness_start_ts == 0)
                     stillness_start_ts = now;
@@ -1246,6 +1313,18 @@ void gesture_imu_start(void)
     if (imu_cfg.resume && bno08x_disable_sensor(SH2_STABILITY_DETECTOR) != ESP_OK)
         ESP_LOGW(TAG, "Failed to disable the BNO085 wake-on-motion detector");
     boot_profile_mark(BP_REPORTS_ON);
+
+    // How sensitive the wake on motion is (boot profile), once per restart: its
+    // threshold and duration decide how much of a pickup it takes to wake.
+    if (!imu_cfg.resume)
+    {
+        uint32_t words[4] = {};
+        uint16_t n = 4;
+        bno08x_lock();
+        const int rc = sh2_getFrs(STABILITY_DETECTOR_CONFIG, words, &n);
+        bno08x_unlock();
+        boot_profile_set_wake_cfg(words, n, rc == SH2_OK ? 0 : rc);
+    }
 }
 
 void gesture_task_start(void)

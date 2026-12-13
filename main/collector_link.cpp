@@ -184,6 +184,8 @@ static void link_task(void *arg)
     cfg.buffer_size = 2048;
     cfg.task_stack = 6 * 1024;
     cfg.task_prio = 4;
+    cfg.task_core_id_set = true;
+    cfg.task_core_id = 0; // Off core 1 (IMU, spell detector): its TLS handshake takes ~1 s of CPU
     cfg.ping_interval_sec = 15;
     s_client = esp_websocket_client_init(&cfg);
     if (!s_client)

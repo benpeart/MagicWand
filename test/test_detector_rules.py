@@ -95,6 +95,18 @@ class Classification(unittest.TestCase):
         self.assertTrue(np.all(states[:50] == D.SETTLING))
 
 
+class ArmOnRotation(unittest.TestCase):
+    def test_arms_on_rotation_alone(self):
+        # Held still (no rotation) but the linear acceleration reads 2 m/s^2, as
+        # after a wake while the BNO085's gravity estimate catches up.
+        rec = stream([(1000, 0, 0, False)])
+        rec["az"] = 2.0
+        _, states = spells(rec, arm_gyro=1)  # The candidate rule
+        self.assertEqual(states[-1], D.IDLE)
+        _, states = spells(rec)  # The firmware: never armed
+        self.assertTrue(np.all(states == D.SETTLING))
+
+
 # Arm at 0 deg, a fast stroke (energy about 6.7), then a slow drift back for 3.5 s
 # (energy about 0.8: above the stop threshold, below 15 % of the stroke's peak).
 FAST_THEN_DRIFT = [(500, 0, 0, False), (400, 0, 20, 10.0), (3500, 20, 10, 1.2), (500, 10, 10, False)]

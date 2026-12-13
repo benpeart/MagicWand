@@ -563,6 +563,7 @@ The firmware has no sound backend yet; the footprint is on the PCB so it can be 
 
 ### Tier 1: Awake & In-Hand
 * **IMU at 100 Hz:** `rv_game`, `linear_accelerometer`, `cal_gyro` at 100 Hz plus `stability_classifier` on-change (≈ 300 reports/s) over 3 MHz SPI on Core 1. The gyro-based fusion draws ≈ 10–11 mA in the BNO085 itself (datasheet Fig. 6-17), the largest awake load besides Wi-Fi.
+* **Core 1 is for the IMU and the spell detector; all networking runs on core 0** with Wi-Fi: the lwIP stack (`CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0`), the MQTT client (`CONFIG_MQTT_USE_CORE_0`) and the collector link (pinned in `collector_link.cpp`). Unpinned, they could run on core 1 at or above the BNO08x driver (priority 5) and `gesture_task` (4). Up to 2.4.5 they were, and while the collector link's TLS handshake ran after a wake (about a second of CPU), the wand lost every IMU reading for 1.2–1.3 s (see *Wake to armed* below).
 * **DFS + `VBUS`-gated Auto Light-Sleep:** `CONFIG_PM_ENABLE`, `CONFIG_PM_DFS_INIT_AUTO`, tickless idle, `CONFIG_ESP_WIFI_SLP_IRAM_OPT`, `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION`. `main/main.cpp` initializes peripherals, exempts the active BNO085 (`IO4/5/6/10/12/13/14`), I2C (`IO8/9`), LED (`IO34/35` + LP5813 EN or `GPIO_PWM` pins; a lit onboard LED stays lit) and haptic (`IO7`) pins from light-sleep isolation, then calls `esp_pm_configure(160/40 MHz, light_sleep = !VBUS)`.
 * **Wi-Fi:** `WIFI_PS_MAX_MODEM`, `listen_interval = 3` (≈ 1 mA idle associated).
 * **LED task** sleeps on `portMAX_DELAY` during static states.
@@ -580,6 +581,18 @@ Target: **≈ 150–170 µA** (prototype after Mods M1/M3), **≈ 80–90 µA** 
 2. **BNO wake source (≈ 0.13 mA BNO085 / 0.06 mA BNO086):** `enter_wake_on_motion_sleep()` disables the 100 Hz reports, enables the accel-only stability detector with `wakeupEnabled`/`alwaysOnEnabled`, puts the hub in SH-2 sleep, and drains SHTP until `HINTN` stays HIGH for 50 ms.
 3. **Pins latched:** `CS`/`RST`/`WAKE` HIGH, **`SCLK`/`MOSI` HIGH and `MISO` pulled up** (Mod M4), all with `gpio_hold_en()`; `gpio_deep_sleep_hold_en()`; EXT0 wake on `IO14` LOW with the RTC pull-up; `esp_deep_sleep_start()`.
 4. **Wake:** `HINTN` LOW → boot → `gpio_deep_sleep_hold_dis()`, `release_bno_deep_sleep_holds()` → re-init. Static IP + RTC-cached BSSID fast scan hides reconnect behind the 180 ms settle and the cast.
+
+**Wake to armed.** In December 2026, after a night on the table, the wand took 3 s or more from being picked up to turning green. A video of a pickup and the boot records ([Measuring Wake Time](build_and_test.md#measuring-wake-time)) split that time into three parts. How long the wand had slept made no difference: timer wakes after 3 s and after 1 h both reached "could arm" at 330 ms.
+
+| Cause | Cost | What was done (firmware) |
+| :--- | :--- | :--- |
+| The BNO085's wake-on-motion detector notices the lift and wakes the chip | ≈ 0.7 s (from the video) | Nothing yet. Its configuration record (FRS `0xED85`) has never been written, so the factory defaults apply; a smooth straight lift doesn't wake it at all. A more sensitive setting would cost false wakes (battery), so it is left until there's a reason |
+| IMU readings lost for 1.2–1.3 s, starting just after the broker connected: networking ran on core 1 (above) | Hid the stability class and the stillness until ≈ 2.1 s | Networking pinned to core 0 (2.4.6). The wake traces have no gaps since |
+| The BNO085's gravity estimate restarts at the wake and takes 2.5–3.5 s to catch up with the pickup, so the linear acceleration reads 1–4 m/s² with the hand still (the rotation is right) | Arming waited for it: 2.3–3.6 s | Until the linear acceleration has once settled, the spell detector judges motion by rotation alone (2.4.6, [Spell Detection §7](spell_detection_design.md#7-positioning-moves)) |
+
+Picked up the same way, the wand now arms 0.8–1.3 s after the wake instead of 2.3–3.6 s. A wake trace (`tools/wake_trace.py`) of each pickup shows the IMU's readings for the first 5 s.
+
+Also found on the way: after a restart the BNO085 reports no stability class for the first ≈ 1.4 s, and the wand used to treat "unknown" as "in hand", so it could arm lying on the table. Since 2.4.3 it arms only once the BNO085 classes it as in hand (stationary, stable or motion).
 5. **Battery check:** a timer also wakes the wand every `WAND_BATTERY_CHECK_INTERVAL_MIN` (60 min). `battery_guard_early_boot()` reads the fuel gauge before anything else starts or any pin hold is released and, if the battery is fine, goes straight back to sleep with the IMU untouched. Each check is a short boot with no Wi-Fi, ≈ 2–3 µA averaged over the hour (estimate). If the battery is low, the wand shuts down (Tier 3).
 
 ### Tier 3: Low-Battery Shutdown

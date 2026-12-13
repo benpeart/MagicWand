@@ -30,10 +30,15 @@ static bool s_quiet;
 static int64_t s_slept_us = -1;      // time asleep (RTC clock), -1 if unknown
 static int64_t s_wake_to_app_us = -1; // sleep tests only: timer expiry -> app_main
 static bool s_reported;
+static const char *s_first_class; // First stability class, NULL until one arrives
+static uint32_t s_wake_cfg[4];
+static int s_wake_cfg_n = -1; // -1 = not read this boot
+static int s_wake_cfg_err;
 
 static const char *const MARK_KEYS[BP_COUNT] = {
     "app_main", "imu_init", "imu_up", "reports_on", "first_report",
-    "quat_valid", "armable", "off_table", "aimed", "armed", "wifi_up", "mqtt_up",
+    "quat_valid", "armable", "stab_first", "off_table", "aimed", "gyro_still", "accel_still", "armed",
+    "wifi_up", "mqtt_up",
 };
 
 void boot_profile_early(void)
@@ -76,6 +81,20 @@ void boot_profile_before_sleep(uint32_t test_timer_s, bool quiet)
     s_rtc_magic = BP_MAGIC;
 }
 
+void boot_profile_set_first_class(const char *cls)
+{
+    if (!s_first_class)
+        s_first_class = cls;
+}
+
+void boot_profile_set_wake_cfg(const uint32_t *words, uint16_t n, int err)
+{
+    s_wake_cfg_err = err;
+    s_wake_cfg_n = err ? 0 : (n > 4 ? 4 : n);
+    for (int i = 0; i < s_wake_cfg_n; i++)
+        s_wake_cfg[i] = words[i];
+}
+
 void boot_profile_sleep_again(void)
 {
     // boot_profile_early() cleared the magic; s_rtc_sleep_at_us still holds
@@ -87,6 +106,11 @@ void boot_profile_sleep_again(void)
 bool boot_profile_is_test_wake(void)
 {
     return s_test_wake;
+}
+
+uint32_t boot_profile_cycle(void)
+{
+    return s_rtc_cycle;
 }
 
 bool boot_profile_quiet(void)
@@ -140,6 +164,21 @@ bool boot_profile_take_report(char *buf, size_t len)
                        boot_profile_cause(), (unsigned long)s_rtc_cycle, s_quiet ? "true" : "false");
     if (s_slept_us >= 0 && off > 0 && (size_t)off < len)
         off += snprintf(buf + off, len - off, ",\"slept_s\":%.1f", s_slept_us / 1e6);
+    if (s_first_class && off > 0 && (size_t)off < len)
+        off += snprintf(buf + off, len - off, ",\"first_class\":\"%s\"", s_first_class);
+    if (s_wake_cfg_n >= 0 && off > 0 && (size_t)off < len)
+    {
+        if (s_wake_cfg_err)
+            off += snprintf(buf + off, len - off, ",\"wake_cfg_err\":%d", s_wake_cfg_err);
+        else
+        {
+            off += snprintf(buf + off, len - off, ",\"wake_cfg\":[");
+            for (int i = 0; i < s_wake_cfg_n && off > 0 && (size_t)off < len; i++)
+                off += snprintf(buf + off, len - off, "%s%lu", i ? "," : "", (unsigned long)s_wake_cfg[i]);
+            if (off > 0 && (size_t)off < len)
+                off += snprintf(buf + off, len - off, "]");
+        }
+    }
     if (s_wake_to_app_us >= 0 && off > 0 && (size_t)off < len)
         off += snprintf(buf + off, len - off, ",\"wake_to_app\":%.1f", s_wake_to_app_us / 1000.0);
     for (int i = 0; i < BP_COUNT && off > 0 && (size_t)off < len; i++)

@@ -121,7 +121,7 @@ A wand whose partition table has no `coredump` partition shows `not saved (needs
 
 ### Measuring Wake Time
 
-How soon a picked-up wand can take a spell depends on how fast it wakes from deep sleep. The USB log can't show that: the console drops in deep sleep, reconnects about a second after a wake, and printing slows the boot. Instead, every boot of a development build sends one JSON record to `wand/<id>/boot_profile` (retained, no Home Assistant entity) with the time each step was reached, in ms since the chip woke:
+How soon a picked-up wand can take a spell depends on how fast it wakes from deep sleep. The USB log can't show that: the console drops in deep sleep, reconnects about a second after a wake, and printing slows the boot. Instead, every boot of a development build sends one JSON record to `wand/<id>/boot_profile` (retained, no Home Assistant entity) with the time each step was reached, in ms since the chip woke. The record goes out once the wand could arm and MQTT is up; after a pickup, only once it has armed (at most 20 s), so a slow pickup's record still has its `armed` time. The power-log service on the home server keeps every record ([power_log.md](../tools/power_log.md)), since the broker holds only the latest. What these records found, and what was changed, is in [Hardware Design §7, *Wake to armed*](hardware_design.md#tier-2-lying-still-anywhere--wake-on-motion-deep-sleep).
 
 | Field | Meaning |
 | --- | --- |
@@ -130,8 +130,11 @@ How soon a picked-up wand can take a spell depends on how fast it wakes from dee
 | `imu_init` → `imu_up` | BNO085 start: about 2 ms when it is resumed after a deep sleep, about 170 ms when it has to be reset |
 | `first_report`, `quat_valid` | First IMU reading (the gyro needs about 90 ms to power up) |
 | `armable` | When the wand could arm if it were in hand: still for 180 ms, as for any spell |
+| `wake_cfg` | After a restart only: the BNO085's wake-on-motion (stability detector) configuration record, FRS 0xED85, as 32-bit words; `[]` = never written, so the factory defaults apply |
+| `stab_first`, `first_class` | When the BNO085's first stability classification arrived, and what it was. After a pickup, `ON_TABLE` here is the sensor's state from before the sleep, not yet updated |
 | `off_table` | When the BNO085 first classed the wand as not on the table (in hand). The wand can't arm before this: until the first classification after a boot it may be lying on the table |
 | `aimed` | When it was first in hand and pointing forward (−45° to +65°) |
+| `gyro_still`, `accel_still` | When the rotation part and the linear-acceleration part of the motion energy, each on its own, first stayed below the stop level (0.45) for 180 ms. The linear acceleration depends on the BNO085's gravity estimate, which restarts at every wake, so a late `accel_still` with an early `gyro_still` points at that estimate settling rather than the hand moving |
 | `armed` | When it actually armed (`null` while it lies on the table): `aimed` → `armed` minus 180 ms is time spent waiting for the hand to hold still |
 | `wifi_up`, `mqtt_up` | Network up |
 
@@ -148,6 +151,7 @@ python tools/boot_timing.py --broker <broker IP> --watch 10             # sends 
 * **`--motion`** keeps the wake-on-motion sensor armed during the timed sleep. Leave the wand still: any wake before the timer is reported as `WOKE EARLY`, which is a false wake.
 * **`--watch N`** is for real use on battery: unplug the wand, let it sleep (45 s on the table), pick it up, and repeat. It shows whether the BNO085 was resumed or had to be reset, and when the wand armed. A motion wake has no timer to say when the chip woke, so the time before `app_main` is taken from `--boot-offset` (default 26 ms, measured on timer wakes).
 * **`--csv out.csv`** also writes every cycle to a file.
+* **Wake trace:** after a pickup, a development build also sends the IMU readings of its first 5 s to `wand/<id>/wake_trace`, for [tools/wake_trace.py](../tools/boot_timing.md) to show what the sensor reported while the wand armed.
 
 ### Measuring Battery Drain
 

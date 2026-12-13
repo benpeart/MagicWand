@@ -3,6 +3,7 @@
 #include "battery_fg.h"
 #include "battery_state.h"
 #include "boot_profile.h"
+#include "wake_trace.h"
 #include "power_log.h"
 #include "led_status.h"
 #include "spell_feedback.h"
@@ -61,6 +62,7 @@ static char s_topic_status[TOPIC_MAX];
 static char s_topic_diag[TOPIC_MAX];
 static char s_topic_cmd[TOPIC_MAX];
 static char s_topic_boot_profile[TOPIC_MAX];
+static char s_topic_wake_trace[TOPIC_MAX];
 static char s_topic_power[TOPIC_MAX];
 
 // Command payloads (Home Assistant button entities publish these to wand/<id>/cmd)
@@ -122,6 +124,7 @@ static void build_identity(void)
     snprintf(s_topic_diag, sizeof(s_topic_diag), "wand/%s/diag", cfg->device_id);
     snprintf(s_topic_cmd, sizeof(s_topic_cmd), "wand/%s/cmd", cfg->device_id);
     snprintf(s_topic_boot_profile, sizeof(s_topic_boot_profile), "wand/%s/boot_profile", cfg->device_id);
+    snprintf(s_topic_wake_trace, sizeof(s_topic_wake_trace), "wand/%s/wake_trace", cfg->device_id);
     snprintf(s_topic_power, sizeof(s_topic_power), "wand/%s/power", cfg->device_id);
     // device_name passed sr_valid_text (no quotes/backslashes), so it is JSON-safe.
     // sw_version is the running firmware (version.txt), so HA shows updates.
@@ -766,6 +769,11 @@ static void ha_task(void *arg)
             static char boot_report[640];
             if (boot_profile_take_report(boot_report, sizeof(boot_report)))
                 esp_mqtt_client_publish(s_mqtt_client, s_topic_boot_profile, boot_report, 0, 1, true);
+
+            // Wake trace (wake_trace.h): ~17 KB, once after a pickup in development builds.
+            static char wake_trace[17408];
+            if (wake_trace_take_report(wake_trace, sizeof(wake_trace)))
+                esp_mqtt_client_publish(s_mqtt_client, s_topic_wake_trace, wake_trace, 0, 1, true);
 
             // Power log (power_log.h): new records come at boot, so about once per wake.
             // Typically ~2.5 KB; at most ~4 KB (24 sleep records, every number at full length).

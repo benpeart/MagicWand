@@ -28,4 +28,12 @@ python tools/boot_timing.py --broker <broker IP> --watch 10             # sends 
 
 **`--watch`** is for real use on battery: unplug the wand, let it sleep (45 s on the table), pick it up, and repeat. It shows whether the BNO085 was resumed or had to be reset, and when the wand armed. Every real wake's record is also kept on the home server, without this tool running ([power_log.md](power_log.md)).
 
+**Wake trace:** a development build also keeps every IMU reading of the first 5 s after a pickup and sends them once to `wand/<id>/wake_trace` (retained; [main/wake_trace.h](../main/wake_trace.h)). [wake_trace.py](wake_trace.py) shows them every 100 ms (rotation rate, linear acceleration, pitch, the BNO085's stability class, the detector state), with times on the same clock as the boot record:
+
+```powershell
+python tools/wake_trace.py --broker <broker IP>              # the latest pickup
+python tools/wake_trace.py --broker <broker IP> --watch 3    # the next 3 pickups
+python tools/wake_trace.py --broker <broker IP> --csv-dir traces   # also every reading, to CSV
+```
+
 No Python packages needed: a minimal MQTT client is included (and [power_log.py](power_log.md) uses it too).

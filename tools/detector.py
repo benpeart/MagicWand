@@ -21,7 +21,9 @@ aim check at the motion's start are the positioning-move rules
 (docs/spell_detection_design.md §7); sessions recorded before them replay
 with both off. Not modelled: the pause while a spell's effect plays (IDLE ->
 COOLDOWN), which only recognize builds have; sessions are recorded with
-capture builds.
+capture builds. Nor the seconds after a wake by motion, when the firmware
+judges motion by rotation alone until the linear acceleration has settled
+(a streaming wand doesn't sleep).
 
 Run on its own, it checks that parity for each session folder given:
     python tools/detector.py data/sessions/*/*
@@ -61,6 +63,9 @@ FIRMWARE = {
     # A spell ends when the energy stays below this fraction of its peak (or the
     # stop threshold, if higher) for still_ms.
     "stop_rel": 0.15,
+    # Candidate rule (off in the firmware): arming judges stillness by rotation
+    # alone, not the whole energy. Arms sooner after a pickup; costs false spells.
+    "arm_gyro": 0,
     # Candidate rule (off in the firmware): a spell must reach this smoothed energy.
     "min_peak": 0.0,
 }
@@ -173,6 +178,10 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
         energy = ema(raw_energy(rec, s), s["alpha"], float(rec["energy"][0]))
     if pitch is None:
         pitch = pitch_deg(rec)
+    arm_gyro = bool(s.get("arm_gyro", 0))
+    if arm_gyro:
+        g = np.sqrt(rec["gx"].astype(np.float64) ** 2 + rec["gy"] ** 2 + rec["gz"] ** 2) / s["gyro_ref"]
+        gyro = ema(g, s["alpha"])
     start, stop, still_us = s["start"], s["stop"], s["still_ms"] * 1000
     min_ms, max_ms, post_us = s["min_ms"], s["max_ms"], s["post_padding_ms"] * 1000
     pmin, pmax, min_peak = s["pitch_min"], s["pitch_max"], s["min_peak"]
@@ -202,7 +211,8 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
         if below:
             still_pitch = p
         if state == SETTLING:
-            if below and ready and st in IN_HAND:
+            held = gyro[i] < stop if arm_gyro else below
+            if held and ready and st in IN_HAND:
                 if settle_ts == 0:
                     settle_ts = t
                 elif t - settle_ts >= still_us:

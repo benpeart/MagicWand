@@ -36,8 +36,11 @@ typedef enum
     BP_FIRST_REPORT,   // first game rotation vector delivered to gesture_task
     BP_QUAT_VALID,     // first valid quaternion
     BP_ARMABLE,        // every arming condition met except being held (settle time included)
+    BP_STAB_FIRST,     // first stability classification after the boot (its class: first_class)
     BP_OFF_TABLE,      // the BNO085 first classed the wand as not on the table (in hand)
     BP_AIMED,          // first reading off the table and pointing forward (ready pitch band)
+    BP_GYRO_STILL,     // the rotation part of the motion energy alone stayed below the stop level for STILL_MS
+    BP_ACCEL_STILL,    // the linear-acceleration part alone did (it depends on the BNO085's gravity estimate)
     BP_ARMED,          // Settled -> IDLE (armed): needs the wand in hand
     BP_WIFI_UP,        // Wi-Fi has an IP address
     BP_MQTT_UP,        // MQTT connected
@@ -58,12 +61,24 @@ void boot_profile_before_sleep(uint32_t test_timer_s, bool quiet);
 // a battery check). Valid after boot_profile_early().
 bool boot_profile_is_test_wake(void);
 
+// The boot counter in this record (counts every boot since power-on).
+uint32_t boot_profile_cycle(void);
+
 // This boot should log nothing even on USB power (a "quiet" sleep test).
 bool boot_profile_quiet(void);
 
 // Why this boot happened: "motion", "battery_check", "sleep_test", "other_wake",
 // "power_on", "restart", "usb_reset" or "reset". Valid after boot_profile_early().
 const char *boot_profile_cause(void);
+
+// The first stability class after the boot ("ON_TABLE", "MOTION", ...); a static
+// string. Only the first call counts.
+void boot_profile_set_first_class(const char *cls);
+
+// The BNO085's wake-on-motion (stability detector) configuration record, FRS
+// 0xED85, as read: n 32-bit words (0 = never written: the factory defaults
+// apply), or err != 0 if it couldn't be read. Reported as "wake_cfg".
+void boot_profile_set_wake_cfg(const uint32_t *words, uint16_t n, int err);
 
 // A battery check (battery_guard) goes back to the same deep sleep: keeps the
 // time the sleep began, so the next wake's slept_s covers the whole sleep.
