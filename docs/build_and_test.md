@@ -6,17 +6,20 @@ Always validate the math and live 2D normalization **before** spending time reco
 
 ## 1. Run the Host Unit Tests
 
-The parts of the firmware that don't touch hardware are compiled with your PC's own compiler and tested in seconds, before anything is flashed. `test/CMakeLists.txt` builds five C/C++ suites and registers them with CTest, along with two PowerShell checks. The C/C++ suites treat compiler warnings as errors (`/W4 /WX` with MSVC, `-Wall -Wextra -Werror` with gcc/clang).
+The parts of the firmware that don't touch hardware are compiled with your PC's own compiler and tested in seconds, before anything is flashed. `test/CMakeLists.txt` builds eight C/C++ suites and registers them with CTest, along with a Python check and two PowerShell checks. The C/C++ suites treat compiler warnings as errors (`/W4 /WX` with MSVC, `-Wall -Wextra -Werror` with gcc/clang).
 
 | Suite | Code under test | What it checks |
 | :--- | :--- | :--- |
-| `gesture_normalize` | `main/gesture_normalize.cpp` | 13 invariants of the 64-point 2D normalizer: static/dynamic 180° shaft roll, yaw/pitch, 350 ms vs 2000 ms tempo, sweep vigor, *Lumos* vs *Nox* separability, micro-bump rejection |
+| `gesture_normalize` | `main/gesture_normalize.cpp` | 13 invariants of the 64-point 2D normalizer: static/dynamic 180° shaft roll, yaw/pitch, 350 ms vs 2000 ms tempo, sweep vigor, upward vs downward stroke direction, micro-bump rejection |
 | `wifi_policy` | `main/wifi_policy.c` | Disconnect-reason classification, known-AP ranking and benching, backoff/jitter bounds, repair ladder, portal and roam decisions, and when the web server runs and keeps the wand awake (150 checks) |
 | `imu_cal_guide` | `main/imu_cal_guide.c` | Guided calibration: pose capture, drift, rest, accuracy and timeout handling (31 checks) |
 | `settings_rules` | `main/settings_rules.c` | Every setup-portal field rule: device IDs, passwords, host names, MQTT URIs, IPv4 and static-IP sets, and the web-page password check (110 checks) |
 | `ota_image` | `main/ota_image.c` | Firmware uploads: slot size, file type, project name and version read from the image header, and the `/version` reply (35 checks) |
+| `spell_list` | `main/data_types.h` | `GestureType` and its names match the class order in `collector/static/spells.json`, the one spell list the app and training use |
 | `crash_summary` | `main/crash_summary.c` | The *Last crash* line in Home Assistant: exception names, saved reasons, backtrace trimmed to fit 255 characters with the build ID always kept, and text that can't break the diagnostics JSON (20 checks) |
-| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `sdkconfig.retail`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, a coredump partition and crash saving on, rollback and image signing on, the signing key never tracked by git; the retail build never turns off a safety check (needs `pwsh`) |
+| `battery_state` | `main/battery_state.c` | The battery state and time to full shown in Home Assistant |
+| `detector_rules` | `tools/detector.py` | The positioning-move rules in the Python copy of the detector: a motion that began outside the aiming cone, and a wand held still outside it, don't arm or fire; casts from ready still do (needs Python with `numpy`; skipped without it) |
+| `build_config` | `partitions.csv`, `sdkconfig.defaults`, `sdkconfig.retail`, `.gitignore`, `version.txt` | What updates depend on: `nvs` unmoved (settings survive), two equal app slots with room to spare, a coredump partition and crash saving on, rollback and image signing on, the signing key never tracked by git; the retail build never turns off a safety check or turns on the raw IMU stream (needs `pwsh`) |
 | `upload_firmware_tool` | `tools/upload_firmware.ps1` | Runs the upload tool against a mock wand: confirmed, rolled back, the same two for a rebuild of the version already running, wrong password, refused image, busy, unreachable (about 1 min; needs `pwsh`) |
 
 ### Windows (Visual Studio 2022 Build Tools / MSVC)
@@ -27,7 +30,7 @@ Prerequisites: [setup §1B](setup_and_configuration.md#b-host-compiler-unit-test
   ```powershell
   .\test\run_host_tests.ps1
   ```
-  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 8`, and exits non-zero if anything fails.
+  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 10`, and exits non-zero if anything fails.
 * **VS Code:** `Ctrl+Shift+P` → **Tasks: Run Test Task** runs the same script. With the **CMake Tools** extension, `.vscode/settings.json` points it at `test/` (not the ESP-IDF project in the repo root). Select the kit **Visual Studio Build Tools 2022 Release - amd64** once; after that the **Testing** panel lists and runs each suite, and you can set breakpoints in the code under test and debug it with the MSVC debugger.
 
 ### Linux / macOS
@@ -38,17 +41,17 @@ cmake --build build-host
 ctest --test-dir build-host --output-on-failure
 ```
 
-Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_*`, or the thresholds in their headers. To add a suite, add a `wand_host_test(...)` line to `test/CMakeLists.txt`.
+Re-run the tests after changing any of the files in the table, the spell list, `WAND_SHAFT_AXIS_*`, or the thresholds in their headers. To add a suite, add a `wand_host_test(...)` line to `test/CMakeLists.txt`.
 
 ---
 
 ## 2. Build & Flash the ESP32-S3 Firmware
 
 1. Select the firmware mode in `main/main.cpp`:
-   * `#define WAND_CAPTURE_MODE 1` — **Capture**: each spell is streamed to your PC (`wifi_capture_task`) for live 2D verification or training data.
-   * `#define WAND_CAPTURE_MODE 0` — **Recognize**: each spell goes to the TFLite Micro model (`inference_task`), and recognized spells are sent to Home Assistant.
+   * `#define WAND_CAPTURE_MODE 1` — **Capture**: each spell is sent to the data-collection server or your PC (`wifi_capture_task`) for live 2D verification or training data, and the status lights are on.
+   * `#define WAND_CAPTURE_MODE 0` — **Recognize**: each spell goes to the TFLite Micro model (`inference_task`); a recognized spell plays its effect and is sent to Home Assistant, and the wand is otherwise dark.
 
-   The flag only chooses where spells go. Everything else runs in both modes: `gesture_task`, `ha_task` (Home Assistant diagnostics and buttons), deep sleep on battery, and firmware updates. So you can test the whole stack before you have trained a model.
+   The flag only chooses where spells go and whether the status lights show. Everything else runs in both modes: `gesture_task`, `ha_task` (Home Assistant diagnostics and buttons), deep sleep on battery, and firmware updates. So you can test the whole stack before you have trained a model.
 2. Set the target (first build or after modifying `sdkconfig.defaults`) and build:
    ```bash
    idf.py set-target esp32s3
@@ -65,7 +68,7 @@ Re-run the tests after changing any of the files in the table, `WAND_SHAFT_AXIS_
 
    > **Signing key:** builds are signed with `secure_boot_signing_key.pem` in the project root (never committed). Create it once, or restore your backup, before the first build. See [Firmware Updates](ota_updates.md) §2.1.
    >
-   > **Over Wi-Fi after the first flash:** USB is needed once to install the two-slot partition table. After that, upload `build/magic_wand.bin` to a wand on USB power from the **Firmware** section of its settings page (`http://<IP>/`), or with `.\tools\upload_firmware.ps1 -Wand <IP>` (VS Code task **Upload firmware to wand (Wi-Fi)**). See [Firmware Updates](ota_updates.md).
+   > **Over Wi-Fi after the first flash:** USB is needed once to install the two-slot partition table. After that, upload `build/magic_wand.bin` to a wand on USB power from the **Firmware** section of its settings page (`http://<IP>/`), or with [`.\tools\upload_firmware.ps1`](../tools/upload_firmware.md) `-Wand <IP>` (VS Code task **Upload firmware to wand (Wi-Fi)**). See [Firmware Updates](ota_updates.md).
 
    > **Manual ROM Download Mode recovery:** Normal flashing is hands-free because `VBUS` (`IO33`) pauses Auto Light-Sleep while plugged into USB-C and `CONFIG_USJ_NO_AUTO_LS_ON_CONNECTION=y` is enabled. If a crash or sleep bug ever locks the COM port, hold **BOOT**, tap **RST**, release **BOOT**, run `idf.py -p COMx flash`, and tap **RST** once after flashing to exit the hardware download-mode latch.
 
@@ -79,11 +82,11 @@ Logs appear only while the wand is on USB power: on battery the firmware turns l
 * `wifi_sup: Online: <ip> via <bssid> ch <n> (<rssi> dBm) in <ms> ms` — connected; the time is from the start of the attempt to an IP address. With no saved network you'll instead see `Opening setup portal (needed)` and slow blue breathing ([Setup §2A](setup_and_configuration.md#a-wi-fi-setup-portal-magicwand-setup-xxxx)).
 * `wifi:pm start, type: 2` (`li: 3`) — confirms `WIFI_PS_MAX_MODEM` with listen interval 3.
 * First boot of a never-calibrated wand: `IMU has never been calibrated; calibration starts when the wand is picked up and held still` ([Setup §3](setup_and_configuration.md#3-bno085-imu-calibration-guided)).
-* LED transitions from **Waking** fade-in to dim steady **Armed (`IDLE`)** after holding the wand still for ~250 ms.
+* With the status lights on (capture mode, or `WAND_STATUS_LIGHTS`): dim yellow after a pickup, then dim green (**armed**, `IDLE`) after holding the wand still for ~180 ms. In recognize mode the wand stays dark until a spell.
 
 ### Retail Build
 
-For finished wands that are handed over, build with `sdkconfig.retail` on top of `sdkconfig.defaults`. It has no logging at all: every log message is compiled out, because nobody reads a handed-over wand's console, so the image is smaller and never spends time formatting text. To diagnose a returned wand, flash the development build over USB. Crash reports still print on a plugged-in console (they don't go through logging), and Home Assistant shows the last reset reason. Everything that keeps a sealed wand safe stays on: stack-overflow checks, watchdogs (a hung task reboots the wand), assertions, rollback and image signing. `test/test_build_config.ps1` fails if `sdkconfig.retail` ever turns one of those off or removes the console.
+For finished wands that are handed over, build with `sdkconfig.retail` on top of `sdkconfig.defaults`. It has no logging at all: every log message is compiled out, because nobody reads a handed-over wand's console, so the image is smaller and never spends time formatting text. To diagnose a returned wand, flash the development build over USB. Crash reports still print on a plugged-in console (they don't go through logging), and Home Assistant shows the last reset reason. Everything that keeps a sealed wand safe stays on: stack-overflow checks, watchdogs (a hung task reboots the wand), assertions, rollback and image signing. `test/test_build_config.ps1` fails if `sdkconfig.retail` ever turns one of those off or removes the console. [tools/build_retail.ps1](../tools/build_retail.md) builds it:
 
 ```powershell
 .\tools\build_retail.ps1        # or VS Code task: Build retail firmware
@@ -123,14 +126,16 @@ How soon a picked-up wand can take a spell depends on how fast it wakes from dee
 | Field | Meaning |
 | --- | --- |
 | `cause` | `motion` (picked up), `sleep_test`, `battery_check` (timer wake), `power_on` or `restart` |
-| `slept_s`, `wake_to_app` | Time asleep; ms from the wake to `app_main` (timer wakes only) |
+| `slept_s`, `wake_to_app` | Time asleep, including any hourly battery checks; ms from the wake to `app_main` (timer wakes only) |
 | `imu_init` → `imu_up` | BNO085 start: about 2 ms when it is resumed after a deep sleep, about 170 ms when it has to be reset |
 | `first_report`, `quat_valid` | First IMU reading (the gyro needs about 90 ms to power up) |
-| `armable` | When the wand could arm if it were in hand: still for 250 ms, as for any spell |
-| `armed` | When it actually armed (`null` while it lies on the table) |
+| `armable` | When the wand could arm if it were in hand: still for 180 ms, as for any spell |
+| `off_table` | When the BNO085 first classed the wand as not on the table (in hand). The wand can't arm before this: until the first classification after a boot it may be lying on the table |
+| `aimed` | When it was first in hand and pointing forward (−45° to +65°) |
+| `armed` | When it actually armed (`null` while it lies on the table): `aimed` → `armed` minus 180 ms is time spent waiting for the hand to hold still |
 | `wifi_up`, `mqtt_up` | Network up |
 
-`tools/boot_timing.py` collects these records (no Python packages needed). With `CONFIG_WAND_SLEEP_TEST` (on in `sdkconfig.defaults`, off in retail), it sends the MQTT command `sleep_test <seconds> [quiet] [motion]` to `wand/<id>/cmd`: the wand goes into its normal wake-on-motion deep sleep, even on USB power, and wakes on a timer, so it can be measured many times without anyone touching it.
+[tools/boot_timing.py](../tools/boot_timing.md) collects these records (no Python packages needed). With `CONFIG_WAND_SLEEP_TEST` (on in `sdkconfig.defaults`, off in retail), it sends the MQTT command `sleep_test <seconds> [quiet] [motion]` to `wand/<id>/cmd`: the wand goes into its normal wake-on-motion deep sleep, even on USB power, and wakes on a timer, so it can be measured many times without anyone touching it.
 
 ```powershell
 python tools/boot_timing.py --broker <broker IP> --cycles 20            # timer wakes; median and worst case per step
@@ -146,7 +151,7 @@ python tools/boot_timing.py --broker <broker IP> --watch 10             # sends 
 
 ### Measuring Battery Drain
 
-Battery drain per state (deep sleep, on the table, armed, casting) is worked out from the fuel gauge, without a meter. See [tools/power_log.md](../tools/power_log.md).
+Battery drain per state (deep sleep, on the table, armed, casting) is worked out from the fuel gauge, without a meter. See [the power log](../tools/power_log.md).
 
 ---
 
@@ -156,16 +161,18 @@ Before recording your dataset, verify that your physical BNO085 mounting axis an
 
 1. Ensure the wand is flashed with `#define WAND_CAPTURE_MODE 1` and the **Training Capture Server IP** (and port `5000`) is configured in the wand's setup portal (`MagicWand-Setup-XXXX`, [Setup §2A](setup_and_configuration.md#a-wi-fi-setup-portal-magicwand-setup-xxxx)) (`http://192.168.4.1/`).
 2. Allow TCP port `5000` through your PC's local firewall—and through your router/VLAN firewall if the wand is on a separate IoT VLAN (e.g., `192.168.2.x` → `192.168.1.x:5000`).
-3. Start the real-time visualizer in verification-only mode (no files saved, no prompts):
+3. Start the [capture server](../tools/capture_server.md) in verification-only mode (no files saved, no prompts):
    ```bash
-   python data/wifi_capture_gestures.py --verify-only
+   python tools/capture_server.py --verify-only
    ```
-4. Pick up the wand, pause ~250 ms until the LED turns dim green (ready), and cast a few spells. Each cast immediately plots on screen:
+4. Pick up the wand, hold it still ~180 ms, pointing forward, until the light turns dim green (ready), and cast a few spells. Each cast immediately plots on screen:
    * **Left plot:** 2D caster-facing plane (`x_norm` vs. `z_norm`) colored **green (start) → red (end)** with `(dx, dz)` directional arrows.
    * **Right plot:** The exact `[64 x 4]` normalized channels fed to TFLite.
 
 ### Visual Verification Checklist
-* **Axis check:** Cast **Lumos** (straight up) and **Nox** (straight down). The line must point straight up (`+Z`) for *Lumos* and straight down (`-Z`) for *Nox*. If it is inverted or sideways, check `WAND_SHAFT_AXIS_{X,Y,Z}` in `main/gesture_normalize.h`.
-* **Roll invariance check:** Cast **Expelliarmus** (`┐`) normally, then rotate the wand $90^\circ$ and $180^\circ$ in your hand and cast it again. All three plots should look nearly identical.
+* **Axis check:** Draw a straight stroke up, then one down, then one to your right. The lines must point up (`+Z`), down (`-Z`) and right (`+X`). Then cast **Arresto Momentum** (a tall M): it must start at the bottom left. If a plot is inverted, mirrored or sideways, check `WAND_SHAFT_AXIS_{X,Y,Z}` in `main/gesture_normalize.h`.
+* **Roll invariance check:** Cast **Petrificus Totalus** normally, then rotate the wand $90^\circ$ and $180^\circ$ in your hand and cast it again. All three plots should look nearly identical.
 * **Speed & vigor check:** Cast **Expecto Patronum** (CCW circle) once briskly (~400 ms) and once slowly (~1.8 s), then once with a small wrist circle and once with a big arm sweep. All four should produce the same centered unit circle.
 * **Pickup-gate check:** Set the wand on the table for a few seconds, then pick it up normally without casting. Nothing should transmit.
+
+The server's plot shows the normalized drawing only. To compare a cast with the spell references and the other spells, use the [data-collection app](data_collection.md), which draws each cast next to its reference.

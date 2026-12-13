@@ -199,13 +199,18 @@ menu "Magic Wand Hardware"
         range -1 21
         default 7
         help
-            Low-side N-MOSFET gate for the optional coin vibration motor. Pulsed for
-            WAND_HAPTIC_PULSE_MS when a spell is accepted. Held LOW in deep sleep.
+            Low-side N-MOSFET gate for the optional coin vibration motor, driven
+            with 20 kHz PWM so each spell's vibration can be strong or soft
+            (main/haptic.h, main/spell_feedback.cpp). Held LOW in deep sleep.
 
     config WAND_HAPTIC_PULSE_MS
-        int "Haptic pulse length (ms)"
+        int "Calibration tick length (ms)"
         range 10 500
         default 40
+        help
+            The buzz that marks each step of the one-time IMU calibration
+            (the last step buzzes three times as long). Spell vibrations are
+            patterns of their own in main/spell_feedback.cpp.
 
     menu "Low-battery shutdown"
         config WAND_BATTERY_LOW_PCT
@@ -248,6 +253,31 @@ menu "Magic Wand Hardware"
                 longest wait before a charging wand comes back on. Each check is
                 a short boot with no Wi-Fi.
     endmenu
+
+endmenu
+
+menu "Magic Wand Feedback"
+    # What the wand shows after a cast: main/spell_feedback.h,
+    # docs/spell_detection_design.md ("Feedback").
+
+    config WAND_FIZZLE
+        bool "Fizzle when a cast isn't recognized"
+        default y
+        help
+            A capture the recognizer thinks is probably a spell, but not surely
+            enough to cast, fizzles: dim orange sparks at the tip and a weak
+            buzz, so the user knows to try again. Motions it judges "not a
+            spell" (moving into position, handling) never show anything.
+
+    config WAND_STATUS_LIGHTS
+        bool "Status lights in recognize builds"
+        default n
+        help
+            Shows the detector's state: yellow = not ready yet, green = ready,
+            white = recording, red blinks = capture rejected. Capture builds
+            (WAND_CAPTURE_MODE 1) always show them. Off, the wand stays dark
+            between spells, like a real wand; the low-battery blink shows
+            either way.
 
 endmenu
 
@@ -396,7 +426,7 @@ menu "Magic Wand Settings (defaults)"
             string "Default training capture server host"
             default "192.168.1.198"
             help
-                Machine running data/wifi_capture_gestures.py (capture build only).
+                Machine running tools/capture_server.py (capture build only).
 
         config WAND_CAPTURE_PORT
             int "Default training capture server port"
@@ -424,15 +454,14 @@ menu "Magic Wand Debug"
             off in retail builds (sdkconfig.retail).
 
     config WAND_RAW_STREAM
-        bool "Raw IMU stream command (spell detector tuning)"
+        bool "Raw IMU stream (spell detector tuning)"
         default n
         help
-            Accepts the MQTT command "raw_stream <seconds>" (0 stops) on
-            wand/<id>/cmd: every IMU reading (100 Hz), with the spell
-            detector's state, is streamed to the capture server's address,
-            and the wand doesn't deep-sleep meanwhile (main/raw_stream.h).
-            tools/coach_detection.py records coached sessions with it and
-            tools/tune_detection.py tunes the detector on them. On in
+            While the data-collection server (WAND_COLLECTOR) holds a session
+            open, every IMU reading (100 Hz), with the spell detector's
+            state, is streamed to it, and the wand doesn't deep-sleep
+            meanwhile (main/raw_stream.h). The server records it with each
+            session, and tools/tune_detection.py tunes the detector on them. On in
             development builds (sdkconfig.defaults), off in retail builds
             (sdkconfig.retail).
 

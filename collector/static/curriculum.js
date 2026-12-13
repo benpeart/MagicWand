@@ -33,14 +33,19 @@ export const POINTING = [
   { id: "feet", n: 1, icon: "🦶", text: "Point the wand at your feet." },
 ];
 
+// Shapes that are not spells. None may look like a spell, or the person would
+// be teaching the wand that the spell isn't one: a zigzag or an S looks like
+// Avada Kedavra, a spiral or a square like Specialis Revelio, a tick or a wave
+// like Petrificus Totalus, an M (an initial) like Arresto Momentum. These are
+// all at least 0.6 from every spell (spells.js pathDistance); the figure 8 is 0.5.
 export const NONSPELL = [
   { id: "doodle", n: 3, icon: "〰️", text: "Draw a squiggly doodle in the air." },
   { id: "letter_a", n: 1, icon: "🅰️", text: "Write the letter A in the air." },
-  { id: "letter_s", n: 1, icon: "🐍", text: "Write the letter S in the air." },
-  { id: "initial", n: 1, icon: "✍️", text: "Write the first letter of your name in the air." },
+  { id: "letter_z", n: 1, icon: "💤", text: "Write the letter Z in the air." },
+  { id: "heart", n: 1, icon: "❤️", text: "Draw a heart in the air." },
   { id: "figure8", n: 2, icon: "♾️", text: "Draw a figure 8 in the air." },
-  { id: "zigzag", n: 1, icon: "⚡", text: "Draw a zigzag in the air." },
-  { id: "spiral", n: 1, icon: "🌀", text: "Draw a spiral in the air." },
+  { id: "house", n: 1, icon: "🏠", text: "Draw a house in the air: a square with a pointed roof." },
+  { id: "cross", n: 1, icon: "❌", text: "Draw a big X in the air." },
   { id: "swish", n: 3, icon: "💨", text: "Swish the wand any way you like." },
   { id: "poke", n: 2, icon: "👉", text: "Poke the air in front of you, twice." },
 ];

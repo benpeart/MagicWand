@@ -13,6 +13,14 @@ const SESSION_SUGGEST_MIN = 15;
 const READY_HINT_MS = 12000;
 const CAST_WAIT_MS = 10000;
 const MAX_ATTEMPTS = 4;
+const REST_END_MS = 1500; // A cast is over once the wand has rested this long after a capture
+const MAX_COLLECT_MS = 30000;
+const UNDO_MS = 2500; // How long "Saved ✓ Undo" shows after an answer
+// Distances between a cast and a spell's shape (spells.js pathDistance; the
+// spells are at least 0.5 apart). Within MATCH_DIST a cast looks like that
+// spell; within SURE_DIST, "I messed it up" contradicts the drawing.
+const MATCH_DIST = 0.45;
+const SURE_DIST = 0.2;
 
 const $ = (id) => document.getElementById(id);
 
@@ -29,12 +37,48 @@ function h(tag, attrs = {}, ...children) {
   return el;
 }
 
-function canvas(cls, size) {
-  return h("canvas", { class: cls, width: size, height: size });
+// A drawing. Its pixels are fixed and sharp at any size fitDrawings() shows it at;
+// line widths scale with them (spells.js drawPath).
+const CANVAS_PX = 800;
+function canvas(cls) {
+  return h("canvas", { class: cls, width: CANVAS_PX, height: CANVAS_PX });
 }
 
 function show(...children) {
-  $("screen").replaceChildren(...children);
+  $("screen").replaceChildren(...children.filter((c) => c != null));
+  fitDrawings();
+}
+
+// Sizes the drawings to the room left once the header, the rest of the screen and
+// the answer buttons are laid out, so a screen always fits the window without
+// scrolling. Drawings side by side share the width. Runs again whenever the
+// window, the screen or the buttons change size.
+const FITTED = new Set(["big", "mid", "third"]); // drawing classes (one, two, three across)
+const FIT_MAX_PX = 760; // a little under CANVAS_PX, so a drawing is never blown up
+function fitDrawings() {
+  const screen = $("screen");
+  const cs = [...screen.querySelectorAll("canvas")].filter((c) => FITTED.has(c.className));
+  if (!cs.length) return;
+  for (const c of cs) c.style.width = c.style.height = "0px";
+  const st = getComputedStyle(screen);
+  const px = (v) => parseFloat(v) || 0;
+  const kids = [...screen.children];
+  const used = document.querySelector(".bar").offsetHeight + $("banner").offsetHeight + $("choices").offsetHeight +
+    px(st.paddingTop) + px(st.paddingBottom) + px(st.rowGap) * (kids.length - 1) +
+    kids.reduce((n, k) => n + k.offsetHeight, 0);
+  const rowOf = (c) => c.closest(".compare, .pair") || c;
+  const rows = [...new Set(cs.map(rowOf))];
+  const tall = (window.innerHeight - used - 4) / rows.length;
+  const width = screen.clientWidth - px(st.paddingLeft) - px(st.paddingRight);
+  for (const row of rows) {
+    const inRow = cs.filter((c) => rowOf(c) === row);
+    const gap = row.tagName === "CANVAS" ? 0 : px(getComputedStyle(row).columnGap);
+    const wide = (width - gap * (inRow.length - 1)) / inRow.length;
+    for (const c of inRow) {
+      const size = Math.max(60, Math.floor(Math.min(tall, wide, FIT_MAX_PX)));
+      c.style.width = c.style.height = `${size}px`;
+    }
+  }
 }
 
 
@@ -221,41 +265,36 @@ $("speech").textContent = speechOn ? "🔊" : "🔇";
 
 // ---- buttons and keys ---------------------------------------------------------
 
-// Keys on the side of the free hand (docs/data_collection.md §4.3).
+// Keys on the side of the free hand (docs/data_collection.md §4.4), by button
+// position: the first button, the usual answer, has the easiest key.
 const KEYS = {
-  right: { good: ["d", " "], wand_error: ["a"], my_error: ["s"] },   // casting right-handed: left hand free
-  left: { good: ["ArrowRight", "Enter"], wand_error: ["ArrowLeft"], my_error: ["ArrowDown"] },
+  right: [["d", " "], ["s"], ["a"], ["w"]], // casting right-handed: left hand free
+  left: [["ArrowRight", "Enter"], ["ArrowDown"], ["ArrowLeft"], ["ArrowUp"]],
 };
-const KEY_LABEL = { " ": "Space", ArrowRight: "→", ArrowLeft: "←", ArrowDown: "↓", Enter: "Enter" };
-let current = []; // the buttons shown: [{id, label, action}]
+// Undo has keys of its own, so pressing an answer key twice can't undo the answer.
+const UNDO_KEYS = ["u", "Backspace"];
+const KEY_LABEL = { " ": "Space", ArrowRight: "→", ArrowLeft: "←", ArrowDown: "↓", ArrowUp: "↑", Enter: "Enter", Backspace: "⌫" };
+let current = []; // the buttons shown: [{id, label, keys}]
 
-// The two answers when a cast wasn't right. Which one decides how the cast is used:
-// wand_error (it started too early or late, cut the cast off, or drew something the
-// person didn't do) is for tuning the detector; my_error (wrong shape or wrong spell)
-// is a real but failed attempt, for measuring how forgiving the model is.
-const MISTAKES = [
-  { id: "wand_error", label: "The wand messed up", action: "wand_error" },
-  { id: "my_error", label: "I messed up", action: "my_error" },
-];
-
-function keyHint(action) {
-  if (!S.person || !action) return null;
-  const k = KEYS[S.person.hand][action];
-  return k ? k.map((x) => KEY_LABEL[x] || x.toUpperCase()).join(" or ") : null;
+function slotKeys(i) {
+  const k = S.person ? KEYS[S.person.hand] : [[...KEYS.right[0], ...KEYS.left[0]]];
+  return k[i] || [];
 }
 
-// Shows buttons and waits for one (button or key). Each option: {id, label, action?, cls?}.
-// action is good/wand_error/my_error, which decides the key.
-async function ask(options) {
-  current = options;
-  $("choices").replaceChildren(...options.map((o) => {
-    const hint = keyHint(o.action);
-    return h("button", { class: o.cls || o.action || "", onclick: () => emit("choice", o.id) },
+// Shows buttons and waits for one (button or key); null after timeout ms.
+// Each option: {id, label, cls?, keys?}. Without keys, the i-th button gets
+// the i-th key. The first button is styled as the usual answer.
+async function ask(options, { timeout = 0 } = {}) {
+  let slot = 0;
+  current = options.map((o, i) => ({ ...o, cls: o.cls ?? (i === 0 ? "good" : ""), keys: o.keys || slotKeys(slot++) }));
+  $("choices").replaceChildren(...current.map((o) => {
+    const hint = S.person && o.keys.length ? o.keys.map((x) => KEY_LABEL[x] || x.toUpperCase()).join(" or ") : null;
+    return h("button", { class: o.cls, onclick: () => emit("choice", o.id) },
       o.label, hint ? h("span", { class: "key" }, hint) : null);
   }));
   try {
-    const ev = await next(["choice"], { filter: (id) => options.some((o) => o.id === id) });
-    return ev.data;
+    const ev = await next(["choice"], { timeout, filter: (id) => options.some((o) => o.id === id) });
+    return ev.type === "timeout" ? null : ev.data;
   } finally {
     current = [];
     $("choices").replaceChildren();
@@ -270,14 +309,11 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();
     return;
   }
-  if (!$("overlay").hidden || !current.length) return;
-  const keys = S.person ? KEYS[S.person.hand] : { good: [...KEYS.right.good, ...KEYS.left.good] };
-  for (const o of current) {
-    if (o.action && keys[o.action] && keys[o.action].includes(e.key)) {
-      e.preventDefault();
-      emit("choice", o.id);
-      return;
-    }
+  if (!$("overlay").hidden) return;
+  const o = current.find((x) => x.keys.includes(e.key));
+  if (o) {
+    e.preventDefault();
+    emit("choice", o.id);
   }
 });
 document.addEventListener("pointerdown", unlockAudio);
@@ -323,24 +359,6 @@ async function waitArmed(text, hintEl) {
   if (hintEl) hintEl.textContent = "";
 }
 
-// After "Cast!": the wand's capture, or {miss} when nothing arrives. The wait
-// is extended while the wand is still seeing motion.
-async function waitForCast(ms = CAST_WAIT_MS) {
-  let deadline = Date.now() + ms;
-  let sawMotion = false;
-  for (;;) {
-    const left = deadline - Date.now();
-    if (left <= 0) return { miss: true, sawMotion };
-    const ev = await next(["capture", "wand"], { timeout: left });
-    if (ev.type === "capture") return ev.data;
-    if (ev.type === "timeout") return { miss: true, sawMotion };
-    if (ev.data.state === "active" || ev.data.state === "completing") {
-      sawMotion = true;
-      deadline = Math.max(deadline, Date.now() + 5000);
-    }
-  }
-}
-
 // A pause the menu can interrupt.
 const pause = (ms) => next([], { timeout: ms });
 
@@ -350,13 +368,151 @@ function spellOf(id) {
   return S.spells.spells[id];
 }
 
+// After "Cast!": every capture until the wand has rested REST_END_MS after the
+// last one (people often move into position first, and the wand may catch that
+// too), or none when nothing arrives within ms. Clicks when the wand starts and
+// stops recording, so the person hears what it caught.
+async function collectCasts(ms = CAST_WAIT_MS) {
+  const caps = [];
+  const start = Date.now();
+  let deadline = start + ms;
+  let sawMotion = false, wasRecording = false, lastAt = 0;
+  for (;;) {
+    const now = Date.now();
+    const recording = !!S.wand && (S.wand.state === "active" || S.wand.state === "completing");
+    const wait = now - start > MAX_COLLECT_MS ? 0
+      : !caps.length ? deadline - now
+        : recording ? 1000 : REST_END_MS - (now - lastAt);
+    if (wait <= 0) return { caps, sawMotion };
+    const ev = await next(["capture", "wand"], { timeout: wait });
+    if (ev.type === "capture") {
+      chime("tock");
+      caps.push(ev.data);
+      lastAt = Date.now();
+    } else if (ev.type === "wand") {
+      const rec = ev.data.state === "active" || ev.data.state === "completing";
+      if (rec && !wasRecording) {
+        chime("tick");
+        sawMotion = true;
+        lastAt = Date.now();
+        if (!caps.length) deadline = Math.max(deadline, Date.now() + 5000);
+      }
+      wasRecording = rec;
+    }
+  }
+}
+
+// Captures the wand kept (not too short, too small or cut off by its time limit).
+const usable = (c) => c.status === "ok" && !c.cut_off;
+const round3 = (x) => Math.round(x * 1000) / 1000;
+
+// A capture compared with every spell: its distance to each, nearest first.
+function compare(capture) {
+  const mine = recentre(capture.drawing);
+  const dists = S.spells.order.map((id) => ({ spell: id, dist: pathDistance(mine, spellOf(id).norm) }))
+    .sort((a, b) => a.dist - b.dist);
+  return { capture, mine, nearest: dists[0], dist: (id) => dists.find((d) => d.spell === id).dist };
+}
+const minBy = (list, f) => list.reduce((a, b) => (f(b) < f(a) ? b : a));
+const looksLikeASpell = (c) => c.nearest.dist < MATCH_DIST;
+
+// Which question to ask about the captures of a cast at spell x
+// (docs/data_collection.md §4.3): what the person did, not whose fault it was.
+//   A  one looks most like x:              "Was that a good x?"
+//   B  one looks more like another spell:  "That looked like y. What happened?"
+//   C  none looks like any spell:          replay it, "Is that what you did?"
+function chooseCase(x, comps) {
+  const asX = comps.filter((c) => c.nearest.spell === x && looksLikeASpell(c));
+  if (asX.length) return { kase: "A", main: minBy(asX, (c) => c.dist(x)) };
+  const spells = comps.filter(looksLikeASpell);
+  if (spells.length) {
+    const main = minBy(spells, (c) => c.nearest.dist);
+    return { kase: "B", main, y: main.nearest.spell };
+  }
+  return { kase: "C", main: minBy(comps, (c) => c.dist(x)) };
+}
+
+// The questions, with their answers. Each answer is the label the cast gets.
+function question(kase, X, Y) {
+  if (kase === "A") return [`Was that a good ${X.name}?`, [
+    { id: "good", label: `Yes, a good ${X.name}` },
+    { id: "my_error", label: "No, I messed it up" },
+    { id: "unsure", label: "Not sure", cls: "" },
+  ]];
+  if (kase === "B") return [`You were asked for ${X.name}, but that looked like ${Y.name}. What happened?`, [
+    { id: "positioning", label: "I moved into position first", cls: "" }, // No answer here is the usual one
+    { id: "wrong_spell", label: `I cast ${Y.name} by mistake` },
+    { id: "wand_error", label: `I cast ${X.name}, the wand got it wrong` },
+  ]];
+  return ["Is that what you did?", [
+    { id: "my_error", label: "Yes, it came out wrong" },
+    { id: "wand_error", label: "No, it missed part of it" },
+    { id: "unsure", label: "Not sure", cls: "" },
+  ]];
+}
+
+// Answers to check by hand before training: "not sure", and answers the
+// drawing contradicts.
+function needsReview(kase, value, distX, others) {
+  return value === "unsure" ||
+    (kase === "B" && value === "wand_error") ||
+    (kase === "A" && value === "my_error" && distX < SURE_DIST) ||
+    others.some(looksLikeASpell); // another capture looked like a spell nobody asked for
+}
+
+// Shows "Saved" with an Undo button for a moment. True if the person undid it.
+async function offerUndo(task, attempt) {
+  const c = await ask([{ id: "undo", label: "Saved ✓ Undo", keys: UNDO_KEYS, cls: "" }], { timeout: UNDO_MS });
+  if (c !== "undo") return false;
+  log("judgement_undo", { task, attempt });
+  return true;
+}
+
+// Asks until an answer sticks (isn't undone); logs each. fields(value) -> the judgement.
+async function judge(options, fields) {
+  for (;;) {
+    const value = await ask(options);
+    const j = fields(value);
+    log("judgement", { ...j, value });
+    if (!(await offerUndo(j.task, j.attempt))) {
+      addPoints(1, "attempt");
+      return value;
+    }
+  }
+}
+
+// Shown when the wand caught nothing, or turned down everything it caught.
+async function noCast(title, task, attempt, res) {
+  chime("oops");
+  if (!res.caps.length) {
+    log("pc_detection", { task: task.id, attempt, saw_motion: res.sawMotion, note: "no capture after the cast prompt" });
+    show(title, h("p", { class: "say" }, res.sawMotion
+      ? "The wand saw you move, but didn't catch a spell. Let's try again."
+      : "The wand didn't see a spell that time. Let's try again."));
+    say("Let's try again.");
+  } else {
+    // The wand blinked red: too short, too small, or cut off by its time limit
+    const last = res.caps[res.caps.length - 1];
+    const why = last.status !== "ok" ? last.status : "cut_off";
+    log("judgement", { task: task.id, attempt, value: "wand_rejected", status: why, captures: res.caps.map((c) => c.file) });
+    const words = {
+      too_short: ["That was a bit quick for the wand. Try a bigger, smoother cast.", "Try a bigger, smoother cast."],
+      cut_off: ["That took too long, so the wand cut off the end. Try a quicker cast, and hold still when you finish.",
+        "Try a quicker cast."],
+    }[why] || ["That was a bit small for the wand. Try a bigger cast.", "Try a bigger cast."];
+    show(title, h("p", { class: "say" }, words[0]));
+    say(words[1]);
+  }
+  await ask([{ id: "again", label: "Try again" }]);
+}
+
 // One spell rep (guided, from memory, or free play). Returns "good" when it counts.
 async function spellRep(task) {
   const sp = spellOf(task.spell);
   const kind = task.kind; // guided | memory | free
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const title = h("h1", { class: "title" }, sp.name);
-    const ref = canvas("big", 480);
+    const ref = canvas("big");
     const say1 = h("p", { class: "say" });
     const hint = h("p", { class: "hint" });
     const label = kind === "guided" ? "Learn" : kind === "memory" ? "From memory" : "Free play";
@@ -365,7 +521,7 @@ async function spellRep(task) {
     // 1. Ready
     chime("step");
     if (!armed()) {
-      prompt(say1, "Pick up the wand and hold it still until the light turns green.");
+      prompt(say1, "Pick up the wand and hold it still, pointing forward, until the light turns green.");
       await waitArmed(null, hint);
     }
     // 2. Show the spell
@@ -378,56 +534,47 @@ async function spellRep(task) {
     // 3. Cast
     chime("cast");
     prompt(say1, `Cast ${sp.name}!`);
-    hint.textContent = "Hold still at the end: a green flash means it worked, red blinks mean try again.";
+    hint.textContent = "Hold still when you finish.";
     log("step", { phase: "cast", task: task.id, attempt });
-    const res = await waitForCast();
-
-    if (res.miss) {
-      log("pc_detection", { task: task.id, attempt, saw_motion: res.sawMotion, note: "no capture after the cast prompt" });
-      chime("oops");
-      show(title, h("p", { class: "say" }, res.sawMotion
-        ? "The wand saw you move, but didn't catch a spell. Let's try again."
-        : "The wand didn't see a spell that time. Let's try again."));
-      say("Let's try again.");
-      await ask([{ id: "again", label: "Try again", action: "good" }]);
-      continue;
-    }
-    if (res.status !== "ok" || res.cut_off) {
-      // The wand blinked red: too short, too small, or cut off by its time limit
-      const why = res.status !== "ok" ? res.status : "cut_off";
-      log("judgement", { task: task.id, attempt, value: "wand_rejected", status: why, capture: res.file });
-      chime("oops");
-      const words = {
-        too_short: ["That was a bit quick for the wand. Try a bigger, smoother cast.", "Try a bigger, smoother cast."],
-        cut_off: ["That took too long, so the wand cut off the end. Try a quicker cast, and hold still when you finish.",
-          "Try a quicker cast."],
-      }[why] || ["That was a bit small for the wand. Try a bigger cast.", "Try a bigger cast."];
-      show(title, h("p", { class: "say" }, words[0]));
-      say(words[1]);
-      await ask([{ id: "again", label: "Try again", action: "good" }]);
+    const res = await collectCasts();
+    const comps = res.caps.filter(usable).map(compare);
+    if (!comps.length) {
+      await noCast(title, task, attempt, res);
       continue;
     }
 
-    // 4. Result
-    const mine = recentre(res.drawing);
-    const dist = pathDistance(mine, sp.norm);
-    const refC = canvas("mid", 360), mineC = canvas("mid", 360);
+    // 4. What did the person do?
+    const { kase, main, y } = chooseCase(task.spell, comps);
+    const others = comps.filter((c) => c !== main);
+    const Y = kase === "B" ? spellOf(y) : null;
+    const [q, options] = question(kase, sp, Y);
+    // Every drawing is labelled. In case B the other spell sits on the far side of
+    // the wand's drawing, so the heading (the spell asked for) never labels it.
+    const size = Y ? "third" : "mid";
+    const refC = canvas(size), mineC = canvas(size), yC = Y ? canvas(size) : null;
     show(title,
       h("div", { class: "compare" },
-        h("figure", {}, refC, h("figcaption", {}, sp.name)),
-        h("figure", {}, mineC, h("figcaption", {}, "Your cast"))),
-      h("p", { class: "say" }, similarityHint(dist, sp.name)),
-      h("p", { class: "hint" }, "Was that the spell you meant to cast?"));
+        h("figure", {}, refC, h("figcaption", {}, Y ? `Asked for: ${sp.name}` : sp.name)),
+        h("figure", {}, mineC, h("figcaption", {}, "What the wand saw")),
+        Y ? h("figure", {}, yC, h("figcaption", {}, `Looks like: ${Y.name}`)) : null),
+      kase === "A" ? h("p", { class: "say" }, similarityHint(main.dist(task.spell), sp.name)) : null,
+      h("p", { class: "say" }, q));
     drawPath(refC, sp.norm);
-    drawPath(mineC, mine);
-    say("Was that what you meant?");
-    // 5. Judge
-    const value = await ask([
-      { id: "good", label: "Good — that's what I meant", action: "good" },
-      ...MISTAKES,
-    ]);
-    log("judgement", { task: task.id, attempt, value, similarity: Math.round(dist * 1000) / 1000, capture: res.file });
-    addPoints(1, "attempt");
+    if (Y) drawPath(yC, Y.norm);
+    if (kase === "C") animatePath(mineC, main.mine, 1600, 1);
+    else drawPath(mineC, main.mine);
+    say(q);
+    const distX = main.dist(task.spell);
+    const value = await judge(options, (v) => ({
+      task: task.id, attempt, case: kase,
+      similarity: round3(distX),
+      nearest: { spell: main.nearest.spell, dist: round3(main.nearest.dist) },
+      ...(v === "wrong_spell" ? { cast_spell: y } : {}),
+      capture: main.capture.file,
+      others: others.map((c) => ({ capture: c.capture.file, nearest: c.nearest.spell, dist: round3(c.nearest.dist) })),
+      rejected: res.caps.filter((c) => !usable(c)).map((c) => c.file),
+      review: needsReview(kase, v, distX, others),
+    }));
     if (value === "good") return "good";
   }
   return "gave_up";
@@ -441,43 +588,50 @@ async function pairRep(task) {
   while (b === a) b = learned[Math.floor(Math.random() * learned.length)];
   const A = spellOf(a), B = spellOf(b);
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    const title = h("h1", { class: "title" }, `${A.name} → ${B.name}`);
     const say1 = h("p", { class: "say" }), hint = h("p", { class: "hint" });
-    show(h("p", { class: "muted" }, "Two in a row"), h("h1", { class: "title" }, `${A.name} → ${B.name}`), say1, hint);
+    show(h("p", { class: "muted" }, "Two in a row"), title, say1, hint);
     chime("step");
-    if (!armed()) { prompt(say1, "Pick up the wand and hold it still until the light turns green."); await waitArmed(null, hint); }
+    if (!armed()) { prompt(say1, "Pick up the wand and hold it still, pointing forward, until the light turns green."); await waitArmed(null, hint); }
     await prompt(say1, `Cast ${A.name}, then ${B.name}, one right after the other.`);
     chime("cast");
     prompt(say1, `Go! ${A.name}, then ${B.name}.`);
     hint.textContent = "Pause for a moment between the two, and hold still at the end.";
     log("step", { phase: "cast", task: task.id, attempt, spells: [a, b] });
-    const caps = [];
-    const first = await waitForCast(CAST_WAIT_MS + 4000);
-    if (!first.miss) {
-      caps.push(first);
-      const second = await waitForCast(7000);
-      if (!second.miss) caps.push(second);
-    }
-    const ok = caps.filter((c) => c.status === "ok" && !c.cut_off);
-    if (ok.length < 2) {
-      log("pc_detection", { task: task.id, attempt, captures: caps.map((c) => c.file), note: "fewer than two spells caught" });
+    const res = await collectCasts(CAST_WAIT_MS + 4000);
+    const comps = res.caps.filter(usable).map(compare);
+    if (comps.length < 2) {
+      log("pc_detection", { task: task.id, attempt, captures: res.caps.map((c) => c.file), note: "fewer than two spells caught" });
       chime("oops");
-      show(h("h1", { class: "title" }, `${A.name} → ${B.name}`),
-        h("p", { class: "say" }, `The wand caught ${ok.length === 1 ? "only one spell" : "no spells"}. Let's try again.`));
-      await ask([{ id: "again", label: "Try again", action: "good" }]);
+      show(title, h("p", { class: "say" }, `The wand caught ${comps.length === 1 ? "only one spell" : "no spells"}. Let's try again.`));
+      await ask([{ id: "again", label: "Try again" }]);
       continue;
     }
-    const c1 = canvas("mid", 360), c2 = canvas("mid", 360);
-    show(h("h1", { class: "title" }, `${A.name} → ${B.name}`),
+    // The first spell is the capture most like it (not the last one); the second, the
+    // capture after it most like the second.
+    const first = minBy(comps.slice(0, -1), (c) => c.dist(a));
+    const second = minBy(comps.slice(comps.indexOf(first) + 1), (c) => c.dist(b));
+    const others = comps.filter((c) => c !== first && c !== second);
+    const c1 = canvas("mid"), c2 = canvas("mid");
+    show(title,
       h("div", { class: "pair" }, h("figure", {}, c1, h("figcaption", {}, A.name)), h("figure", {}, c2, h("figcaption", {}, B.name))),
-      h("p", { class: "hint" }, "Were those the two spells you meant?"));
-    drawPath(c1, recentre(ok[0].drawing));
-    drawPath(c2, recentre(ok[1].drawing));
-    const value = await ask([
-      { id: "good", label: "Good", action: "good" },
-      ...MISTAKES,
-    ]);
-    log("judgement", { task: task.id, attempt, value, spells: [a, b], captures: ok.map((c) => c.file) });
-    addPoints(1, "attempt");
+      h("p", { class: "say" }, "Were those the two spells you meant?"));
+    drawPath(c1, first.mine);
+    drawPath(c2, second.mine);
+    const dists = [first.dist(a), second.dist(b)];
+    const value = await judge([
+      { id: "good", label: "Yes, both good" },
+      { id: "my_error", label: "I messed one up" },
+      { id: "wand_error", label: "The wand got one wrong" },
+      { id: "unsure", label: "Not sure", cls: "" },
+    ], (v) => ({
+      task: task.id, attempt, spells: [a, b],
+      similarity: dists.map(round3),
+      captures: [first.capture.file, second.capture.file],
+      others: others.map((c) => ({ capture: c.capture.file, nearest: c.nearest.spell, dist: round3(c.nearest.dist) })),
+      // A "good" pair whose drawings don't look like the spells contradicts itself
+      review: v === "unsure" || (v === "good" && dists.some((d) => d >= MATCH_DIST)) || others.some(looksLikeASpell),
+    }));
     if (value === "good") return "good";
   }
   return "gave_up";
@@ -512,7 +666,7 @@ async function otherRep(task) {
   prompt(say1, it.text);
   log("step", { phase: "do", task: task.id });
   await pause(1200);
-  await ask([{ id: "done", label: "Done", action: "good" }]);
+  await ask([{ id: "done", label: "Done" }]);
   addPoints(1, "task");
   return "good";
 }
@@ -647,22 +801,23 @@ async function wandCheck() {
   const live = (wands) => render(); // Keep the lines current while the button waits
   onWands = live;
   try {
-    await ask([{ id: "go", label: "Let's go", action: "good" }]);
+    await ask([{ id: "go", label: "Let's go" }]);
   } finally {
     onWands = null;
   }
 }
 
-// What the wand's light means (led_status.cpp), each dot animated like the real thing.
+// What the wand's status lights mean (led_status.h; capture builds show them),
+// each dot animated like the real thing.
 function ledLegend() {
   const rows = [
     ["off", "Dark", "Asleep, or lying on the table. Pick it up."],
-    ["wait", "Yellow", "Wait: hold it still."],
+    ["wait", "Yellow", "Wait: hold it still, pointing forward."],
     ["lowbat", "Blinking yellow", "Wait, and the wand needs charging soon."],
     ["ready", "Dim green", "Ready: cast your spell."],
     ["record", "White", "Recording. Hold still when you finish."],
-    ["good", "Green flash", "It worked!"],
-    ["bad", "Two red blinks", "That one didn't work. Try again."],
+    ["good", "Green flash", "Caught it!"],
+    ["bad", "Two red blinks", "That one didn't count. Try again."],
   ];
   return h("div", { class: "leds" }, ...rows.map(([cls, look, meaning]) =>
     h("div", { class: "led-row" }, h("span", { class: `led led-${cls}` }), h("b", {}, look), h("span", {}, meaning))));
@@ -670,23 +825,30 @@ function ledLegend() {
 
 async function tutorial() {
   const keys = S.person.hand === "right"
-    ? "on the left of the keyboard: D or Space for Good, A if the wand messed up, S if you messed up"
-    : "on the right of the keyboard: → or Enter for Good, ← if the wand messed up, ↓ if you messed up";
+    ? "on the left of the keyboard: D or Space for the first answer, then S, A and W for the next ones"
+    : "on the right of the keyboard: → or Enter for the first answer, then ↓, ← and ↑ for the next ones";
+  const undo = S.person.hand === "right" ? "U" : "Backspace";
   const cards = [
     ["🪄", "Hold the wand like a long pen, pointing forward, away from you."],
     ["✨", "Cast big, smooth spells. The wand sees the path its tip draws in the air."],
-    ["💡", "Watch the light on the wand. Yellow means wait: hold it still. Green means ready: cast your spell. " +
-      "It turns white while it records. Hold still when you finish: a green flash means it worked, and red blinks mean try again.",
+    ["💡", "Watch the light on the wand. Yellow means wait: hold it still, pointing forward. Green means ready: cast your spell. " +
+      "It turns white while it records, and this computer clicks when it starts and stops. " +
+      "Hold still when you finish: a green flash means the wand caught it, and red blinks mean try again. " +
+      "If a spell ends with the wand pointing up at the ceiling or down at the floor, bring it back to pointing forward for the next one.",
       ledLegend()],
     ["⌨️", `Answer with the big buttons, or with keys ${keys}. Esc opens the menu.`],
-    ["🤔", "If a cast isn't right, tell us whose fault it was. The wand messed up: it started too early or too late, cut your cast off, or drew something you didn't do. I messed up: you drew the wrong shape or the wrong spell."],
+    ["🤔", "After each cast you'll see what the wand saw, and we'll ask what you did. " +
+      "If it looks like the spell, tell us if it was a good one. " +
+      "If it looks like a different spell, tell us what happened: maybe you moved the wand into position first, or cast the other spell by mistake. " +
+      "If it doesn't look like any spell, tell us if that's what you did. \"Not sure\" is always a fine answer."],
+    ["↩️", `Pressed the wrong answer? Right after you answer, "Saved ✓ Undo" shows for a moment: press it, or ${undo}, to answer again.`],
     ["⭐", "Every try earns a star. There are no wrong answers: telling us honestly what went wrong helps just as much as a good cast."],
   ];
   for (const [icon, text, extra] of cards) {
     const p = h("p", { class: "say" });
     show(h("div", { class: "icon" }, icon), p, extra || null);
     prompt(p, text);
-    await ask([{ id: "next", label: "Continue", action: "good" }]);
+    await ask([{ id: "next", label: "Continue" }]);
   }
 }
 
@@ -710,7 +872,7 @@ async function wrapUp(reason) {
     ["easiest", "Which spell felt best to cast?", [...spellOpts, { id: "none", label: "None" }]],
     ["awkward", "Was anything awkward?", [
       { id: "holding", label: "Holding the wand" }, { id: "remembering", label: "Remembering the spells" },
-      { id: "buttons", label: "The buttons" }, { id: "nothing", label: "Nothing" }]],
+      { id: "buttons", label: "Answering on screen" }, { id: "nothing", label: "Nothing" }]],
   ];
   if (learned.length) {
     for (const [key, q, opts] of questions) {
@@ -734,7 +896,7 @@ async function wrapUp(reason) {
     h("p", { class: "hint" }, `Academy progress: ${Math.round(frac * 100)}%`), bar,
     h("p", { class: "say" }, S.progress.graduated ? "Thank you for all your help!" : "See you next time!"));
   say(S.progress.graduated ? "Thank you for all your help!" : "Great work! See you next time.");
-  await ask([{ id: "done", label: "Finish", action: "good" }]);
+  await ask([{ id: "done", label: "Finish" }]);
 }
 
 async function graduate() {
@@ -747,7 +909,7 @@ async function graduate() {
     h("h1", { class: "title" }, "Certificate of Wandcraft"),
     h("p", { class: "say" }, `${S.person.name} has completed every lesson of the Magic Wand Academy.`)));
   await say(`Congratulations ${S.person.name}! You've completed the Academy.`);
-  await ask([{ id: "ok", label: "Hooray!", action: "good" }]);
+  await ask([{ id: "ok", label: "Hooray!" }]);
 }
 
 // The lessons, until the person stops, the curriculum is done, or the session ends.
@@ -759,7 +921,7 @@ async function lessons() {
       const p = h("p", { class: "say" });
       show(h("div", { class: "icon" }, "⏰"), p);
       prompt(p, `That's ${SESSION_SUGGEST_MIN} minutes. Great work! Stop here for today, or keep going?`);
-      const c = await ask([{ id: "stop", label: "Stop for today", action: "good" }, { id: "more", label: "Keep going", action: "wand_error" }]); // wand_error: just for its key
+      const c = await ask([{ id: "stop", label: "Stop for today" }, { id: "more", label: "Keep going" }]);
       log("menu", { action: c === "stop" ? "stop_at_suggestion" : "continue_past_suggestion" });
       if (c === "stop") return "stopped";
     }
@@ -792,7 +954,7 @@ async function session(resumed) {
     if (!(e instanceof Interrupt)) throw e;
     if (e.reason === "ended") {
       show(h("h1", { class: "title" }, "The session ended"), h("p", { class: "say" }, "Everything so far is saved."));
-      await ask([{ id: "ok", label: "OK", action: "good" }]);
+      await ask([{ id: "ok", label: "OK" }]);
       return;
     }
     reason = "stopped";
@@ -838,7 +1000,7 @@ async function main() {
       if (!(e instanceof Interrupt)) {
         show(h("h1", { class: "title" }, "Something went wrong"), h("p", { class: "say" }, e.message));
         pendingInterrupt = null;
-        await ask([{ id: "ok", label: "Start again", action: "good" }]);
+        await ask([{ id: "ok", label: "Start again" }]);
       }
     }
     if (S.sessionId) send({ op: "end", reason: "stopped" }); // Never leave a session open
@@ -848,5 +1010,16 @@ async function main() {
     updateHeader();
   }
 }
+
+// Refit the drawings when the window, the screen's text or the buttons change size.
+let fitQueued = false;
+const refit = () => {
+  if (fitQueued) return;
+  fitQueued = true;
+  requestAnimationFrame(() => { fitQueued = false; fitDrawings(); });
+};
+window.addEventListener("resize", refit);
+new ResizeObserver(refit).observe($("choices"));
+new ResizeObserver(refit).observe($("screen"));
 
 main();

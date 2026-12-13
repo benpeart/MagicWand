@@ -11,6 +11,7 @@
 #include "battery_guard.h"
 #include "led_status.h"
 #include "haptic.h"
+#include "spell_feedback.h"
 #include "wifi_mgr.h"
 #include "wand_stats.h"
 #include "wand_settings.h"
@@ -28,7 +29,7 @@
 // Firmware Build Mode: chooses only where each captured spell goes. Everything
 // else (Home Assistant, diagnostics, deep sleep, firmware updates) runs in both.
 //   1 = Capture: stream the normalized 64-pt 2D spell to the PC over TCP
-//       (data/wifi_capture_gestures.py) for live viewing or training data
+//       (tools/capture_server.py) for live viewing or training data
 //   0 = Recognize: run the TFLite Micro model and send recognized spells to
 //       Home Assistant
 // =========================================================================
@@ -133,6 +134,13 @@ extern "C" void app_main(void)
     power_log_wake();  // Charge at wake (power_log.h)
     led_status_init();
     haptic_init();
+    // Status lights for capture builds (the person recording needs them) or when
+    // enabled for debugging; otherwise the wand stays dark between spells.
+#if CONFIG_WAND_STATUS_LIGHTS
+    spell_feedback_init(true);
+#else
+    spell_feedback_init(WAND_CAPTURE_MODE);
+#endif
     queues_init();
 
     // Start the gesture pipeline (Core 1) before Wi-Fi so pickup settle

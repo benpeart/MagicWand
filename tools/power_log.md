@@ -1,4 +1,6 @@
-# Measuring Battery Drain
+# power_log.py — Measuring Battery Drain
+
+[tools/power_log.py](power_log.py) · [All tools](README.md)
 
 The battery wires can't take a meter in series, so current is worked out from the MAX17048 fuel gauge instead. Every build (retail too) keeps a power log in RTC memory ([main/power_log.h](../main/power_log.h)). It holds the last 48 records and survives deep sleep and restarts, but not power loss. Each record has the charge (at the gauge's full 1/256 % resolution) and the cell voltage:
 
@@ -16,6 +18,8 @@ Each boot sends the whole log to `wand/<id>/power` (retained). [power_log.py](po
 scp ben@MediaCenter:docker/magicwand/data/power_log.csv .
 python tools/power_log.py analyze --capacity 350
 ```
+
+The same service also keeps every boot's wake timings (`wand/<id>/boot_profile`, the record [boot_timing.py](boot_timing.md) reads) in `~/docker/magicwand/data/boot_profile.jsonl`, one JSON record per line with the time it arrived. The wand only keeps its latest record, so this is how a slow wake (after a night asleep, say) can be looked at afterwards. Change the file with `--boot-log`.
 
 Collecting on a PC still works (`collect` skips records the CSV already has), for a wand whose broker isn't on the home server:
 

@@ -59,6 +59,11 @@ wand_host_test(crash_summary
 wand_host_test(battery_state
     SOURCES ${MAIN_DIR}/battery_state.c test_battery_state_host.c)
 
+wand_host_test(spell_list
+    SOURCES test_spell_list_host.cpp)
+target_compile_definitions(spell_list PRIVATE
+    SPELLS_JSON="${CMAKE_CURRENT_SOURCE_DIR}/../collector/static/spells.json")
+
 # Not a test: the spell normalizer as a shared library for the training tools
 # (training/wand_capture.py loads it), so features on the PC come from the
 # same code as on the wand.
@@ -70,6 +75,17 @@ if(MSVC)
 else()
     target_compile_options(wand_normalize PRIVATE -Wall -Wextra -Werror)
     target_link_libraries(wand_normalize PRIVATE m)
+endif()
+
+# Python check (needs numpy; skipped without it): the positioning-move rules in
+# tools/detector.py, the Python copy of the wand's detector.
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME detector_rules
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/test_detector_rules.py)
+    set_tests_properties(detector_rules PROPERTIES SKIP_RETURN_CODE 77)
+else()
+    message(STATUS "Python 3 not found: skipping the detector rules test")
 endif()
 
 # PowerShell checks (need pwsh 7): the firmware-upload tool against a mock

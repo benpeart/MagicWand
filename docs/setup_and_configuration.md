@@ -45,7 +45,7 @@ pip install --upgrade pip
 pip install numpy matplotlib tensorflow
 ```
 
-> **Note:** For `--verify-only` or data capture on a machine without TensorFlow, only `numpy` and `matplotlib` are required.
+> **Note:** For `--verify-only` or data capture on a machine without TensorFlow, only `numpy` and `matplotlib` are required. The detector-tuning and spell-screening tools need only `numpy`. Each tool's needs are on its page in [tools/](../tools/README.md).
 
 ---
 
@@ -63,7 +63,7 @@ Every Wi-Fi and Home Assistant setting can be changed **on the wand itself**, in
    * **Home Assistant (MQTT):** device name, device ID (unique per wand; `a-z`, `0-9`, `_`, `-`), broker URI (`mqtt://<broker IP>:1883`; use an IP, `.local` names don't resolve), MQTT username and password.
    * **Setup portal:** the portal's own password (8–63 characters; anyone who joins can change every setting, so change the public default), whether the settings page stays reachable on your home network while the wand is on USB power (**Web access on USB power**, on by default), and how long the portal stays open with nobody connected.
    * **Advanced Wi-Fi:** optional static IP (IP, gateway and netmask together, DNS optional), roaming threshold and hysteresis, DHCP timeout, maximum retry delay, and whether a reboot is allowed as the last repair step. Leave the static IP empty and reserve an address for the wand in your router's DHCP instead: the firmware re-requests its last address on wake, which is almost as fast.
-   * **Wand:** whether to prompt for IMU calibration until one succeeds, and the training capture server (the machine running `data/wifi_capture_gestures.py`). Development builds also have the data-collection server URL and wand token ([collector/README.md §3](../collector/README.md#3-point-the-wand-at-the-server)).
+   * **Wand:** whether to prompt for IMU calibration until one succeeds, and the training capture server (the PC running [tools/capture_server.py](../tools/capture_server.md)). Development builds also have the data-collection server URL and wand token ([collector/README.md §3](../collector/README.md#3-point-the-wand-at-the-server)).
    * **Firmware** (below the form): shows the running version and uploads a new `magic_wand.bin`. See [Firmware Updates](ota_updates.md).
 4. Tap **Save & Restart**. Every value is checked first; if one is rejected the page says which and nothing is saved. Otherwise the wand saves, forgets the access points it learned on the old network if the network or password changed, and restarts with the new settings. On DHCP it uses the hostname **`magic-wand`**.
 
@@ -98,7 +98,8 @@ Verify these defaults in `sdkconfig.defaults` and `main/led_status.cpp` match yo
   * **Custom PCB (default):** `WAND_LED_BACKEND_LP5813`: TI LP5813 on the OMGS3 I2C bus (`IO8`/`IO9`, addr `0x50`), `EN` on `IO1`, 1–4 common-anode RGB LEDs (`WAND_LP5813_LED_COUNT`), boost `WAND_LP5813_BOOST_MV` = 4500, per-color current/white balance `WAND_LP5813_DC_{RED,GREEN,BLUE}`. If the chip doesn't answer, the firmware logs a warning and runs without LEDs.
   * **Prototype:** `WAND_LED_BACKEND_OMGS3_ONBOARD`: the OMGS3's own addressable LED, powered only while lit. `WAND_ONBOARD_LED_BRIGHTNESS` (default 50 %) and `WAND_ONBOARD_LED_ORDER` (GRB; switch to RGB if red or yellow look green). `WAND_LED_BACKEND_NONE`, or the default LP5813 backend (which finds no chip and runs without LEDs), also work. See [Hardware Design §2.3](hardware_design.md#23-prototype-led-feedback--haptic-motor).
   * **`WAND_LED_BACKEND_GPIO_PWM`:** plain LEDs on GPIOs driven by LEDC PWM, pins `WAND_LED_{R,G,B}_GPIO` (default `IO1`/`IO2`/`IO11`). Not used by the current prototype.
-  * **Haptic motor:** `WAND_HAPTIC_GPIO` (default `IO7`, `-1` if not fitted) and `WAND_HAPTIC_PULSE_MS`.
+  * **Haptic motor:** `WAND_HAPTIC_GPIO` (default `IO7`, `-1` if not fitted) and `WAND_HAPTIC_PULSE_MS` (the calibration tick).
+  * **Feedback (`menuconfig` → Magic Wand Feedback):** `WAND_FIZZLE` (on: a cast the wand can't read fizzles) and `WAND_STATUS_LIGHTS` (off: the wand stays dark except for spell effects; capture builds show the status lights anyway). See [Hardware Design §6](hardware_design.md#6-feedback-light-vibration--sound).
   * Wiring and schematic: [Hardware Design & Power Guide](hardware_design.md) §2 (prototype) and §4 (custom PCB).
 
 ---
@@ -133,7 +134,7 @@ The wand uses MQTT discovery, so it appears automatically as a device named **Ma
 
 | Entity | Type | Notes |
 | :--- | :--- | :--- |
-| Spell | Event | Fires for every recognized spell; attributes carry confidence, margin, battery and RSSI. Use it as an automation trigger |
+| Spell | Event | Fires for every recognized spell; the `event_type` is the spell's id (`expecto_patronum`, `avada_kedavra`, `arresto_momentum`, `alohomora`, `petrificus_totalus`, `specialis_revelio`), and attributes carry confidence, margin, battery and RSSI. Use it as an automation trigger; examples are in [Training & Deployment §C.3](training_and_deployment.md#c3-example-home-assistant-automations) |
 | Battery | Sensor | State of charge (%) |
 | Battery state | Sensor | `Charging`, `Full`, `Not charging` (on USB but not filling, e.g. a weak charger or a fault) or `On battery`. Updated within seconds of plugging in or unplugging, and every minute on USB |
 | Time to full | Sensor | Estimated minutes until full while charging, from the fuel gauge's charge rate. Empty when not charging and from 98%, where the charger slows down |

@@ -26,15 +26,16 @@ async function refresh() {
   $("wands").textContent = d.wands.length ? d.wands.map(wandLine).join("\n") : "No wand connected.";
   $("live").textContent = d.live.length
     ? d.live.map((s) => `${s.person} on ${s.device_id}: ${s.health.records} readings, ${s.health.captures} captures, ` +
-        `${s.health.lost_readings} lost, ${s.browsers} browser(s)`).join("\n")
+        `${s.health.lost_readings} lost, ${s.health.to_review || 0} to review, ${s.browsers} browser(s)`).join("\n")
     : "None.";
 
   const rows = d.people.map((p) => {
     const tr = document.createElement("tr");
     const lost = p.sessions.reduce((n, s) => n + ((s.health && s.health.lost_readings) || 0), 0);
     const caps = p.sessions.reduce((n, s) => n + s.captures, 0);
+    const review = p.sessions.reduce((n, s) => n + ((s.health && s.health.to_review) || 0), 0);
     tr.append(cell(p.name), cell(p.hand), cell(p.age_group || "—"), cell(p.points), cell(p.sessions.length),
-      cell(caps), cell(lost));
+      cell(caps), cell(lost), cell(review));
     const td = document.createElement("td");
     const del = document.createElement("button");
     del.className = "danger";

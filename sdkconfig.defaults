@@ -221,12 +221,17 @@ CONFIG_WAND_LP5813_DC_RED=200
 CONFIG_WAND_LP5813_DC_GREEN=160
 CONFIG_WAND_LP5813_DC_BLUE=200
 
-# Haptic motor on IO7: a short buzz confirms a spell or a calibration step.
+# Haptic motor on IO7: each spell's vibration, the fizzle, and calibration ticks.
 CONFIG_WAND_HAPTIC_GPIO=7
 CONFIG_WAND_HAPTIC_PULSE_MS=40
 
-# Development MQTT commands: "sleep_test" (boot/wake timing, main/boot_profile.h) and
-# "raw_stream" (spell detector tuning, main/raw_stream.h). Off in retail.
+# After a cast: spell effects, the fizzle, and (debugging only) the status lights.
+CONFIG_WAND_FIZZLE=y
+# CONFIG_WAND_STATUS_LIGHTS is not set
+
+# Development: the MQTT command "sleep_test" (boot/wake timing, main/boot_profile.h)
+# and the raw IMU stream to the data-collection server (detector tuning,
+# main/raw_stream.h). Off in retail.
 CONFIG_WAND_SLEEP_TEST=y
 CONFIG_WAND_RAW_STREAM=y
 # The data-collection server link (main/collector_link.h). Its URL and token are

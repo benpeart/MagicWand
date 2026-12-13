@@ -8,7 +8,10 @@ boot publishes the last 48 records to wand/<id>/power (retained).
   collect   Subscribes and appends new records to a CSV. Leave it running for
             days while the wand is used normally, on battery. Records made
             while it is not running are kept on the wand (48: about two days
-            untouched) and arrive at its next wake.
+            untouched) and arrive at its next wake. It also keeps every boot's
+            wake timings (wand/<id>/boot_profile, see boot_timing.py) in a
+            JSON-lines file next to the CSV (--boot-log), so a slow wake can be
+            looked at afterwards; the wand only keeps its latest one.
   analyze   Works out the drain from the CSV, in %/h and in mA:
             - deep sleep, from the hour-long gaps between battery checks;
             - awake, from whole wake-and-sleep cycles, with wakes that streamed
@@ -112,8 +115,45 @@ def upgrade_csv(path):
     print(f"Upgraded {path} to the new columns ({len(rows)} records kept; the old file is {path}.bak)")
 
 
+def last_boot_record(path):
+    """The last record in the boot log, so a retained copy isn't stored twice."""
+    if not os.path.exists(path):
+        return None
+    last = None
+    with open(path, "rb") as f:
+        for line in f:
+            if line.strip():
+                last = line
+    if last is None:
+        return None
+    try:
+        r = json.loads(last)
+    except ValueError:
+        return None
+    r.pop("received", None)
+    r.pop("retained", None)
+    return r
+
+
+def log_boot(path, payload, retained, last):
+    """Appends one boot record (with the time it arrived) unless it is the one
+    already stored. Returns the record, or None if it was skipped."""
+    try:
+        r = json.loads(payload)
+    except ValueError:
+        return None
+    if not isinstance(r, dict) or r == last:
+        return None
+    row = {"received": datetime.now().isoformat(timespec="seconds"), "retained": retained, **r}
+    with open(path, "ab") as f:
+        f.write((json.dumps(row) + "\n").encode())
+    return r
+
+
 def collect(args):
     upgrade_csv(args.csv)
+    boot_log = args.boot_log or os.path.join(os.path.dirname(os.path.abspath(args.csv)), "boot_profile.jsonl")
+    last_boot = last_boot_record(boot_log)
     rows = load_csv(args.csv)
     seen = {(r["epoch"], int(r["seq"])) for r in rows}
     # Wall clock = RTC time + offset, per epoch; known only from a live message
@@ -130,14 +170,18 @@ def collect(args):
         writer.writeheader()
 
     topic = f"wand/{args.device_id}/power"
+    boot_topic = f"wand/{args.device_id}/boot_profile"
 
     def connect():
         m = RetainMqtt(args.broker, client_id=f"power-log-{int(time.time())}")
         m.subscribe(topic)
+        if not args.once:
+            m.subscribe(boot_topic)
         return m
 
     m = connect()
-    print(f"Collecting {topic} into {args.csv} ({len(seen)} records so far). Ctrl-C to stop.", flush=True)
+    print(f"Collecting {topic} into {args.csv} ({len(seen)} records so far)"
+          + ("" if args.once else f", and {boot_topic} into {boot_log}") + ". Ctrl-C to stop.", flush=True)
     last_live = {}
     try:
         while True:
@@ -163,6 +207,13 @@ def collect(args):
                 if args.once:
                     print("No record on the broker yet.")
                     break
+                continue
+            if t == boot_topic and payload:
+                r = log_boot(boot_log, payload, m.retained, last_boot)
+                if r is not None:
+                    last_boot = r
+                    print(f"{datetime.now():%Y-%m-%d %H:%M:%S}  boot record: {r.get('cause')}, "
+                          f"armed at {r.get('armed')} ms", flush=True)
                 continue
             if t != topic or not payload:
                 continue
@@ -391,6 +442,8 @@ def main():
     c.add_argument("--broker", required=True, help="MQTT broker host")
     c.add_argument("--device-id", default="magic_wand_001")
     c.add_argument("--once", action="store_true", help="take the retained record and exit")
+    c.add_argument("--boot-log", help="JSON-lines file for the boot records "
+                   "(default: boot_profile.jsonl next to the CSV)")
     a = sub.add_parser("analyze", help="work out the drain per state from the CSV")
     a.add_argument("--capacity", type=float, default=350, help="cell capacity in mAh (default 350)")
     for p in (c, a):

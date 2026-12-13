@@ -5,7 +5,7 @@ The wand is sealed in its handle, so firmware updates come over Wi-Fi. USB is ne
 An update is one file upload to the wand's own web server: `build/magic_wand.bin` sent to `http://<wand>/update`. You can send it two ways:
 
 * **From a browser:** the **Firmware** section of the settings page (pick the file, press **Upload & Install**).
-* **From the PC:** `tools/upload_firmware.ps1`, the VS Code task **Upload firmware to wand (Wi-Fi)**, or a single `curl` command.
+* **From the PC:** [`tools/upload_firmware.ps1`](../tools/upload_firmware.md), the VS Code task **Upload firmware to wand (Wi-Fi)**, or a single `curl` command.
 
 The wand needs no extra server, manifest, router rule or Home Assistant setup. The PC (or the phone or laptop on the setup network) opens the connection, so updates work from anywhere that can already open the settings page.
 

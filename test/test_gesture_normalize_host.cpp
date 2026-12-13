@@ -4,7 +4,7 @@
 //   2. Dynamic mid-spell shaft roll invariance (twisting wand in fingers while casting)
 //   3. Speed / tempo invariance via arc-length resampling (350 ms flick vs 2000 ms slow cast)
 //   4. Vigor / sweep-amplitude invariance via isotropic RMS scaling
-//   5. Spell separability (Lumos UP vs Nox DOWN vs Expecto Patronum Circle vs Expelliarmus)
+//   5. Direction is kept (an upward stroke and a downward stroke stay opposite)
 //   6. Micro-bump / stationary / degenerate quaternion rejection
 
 #include <cstdio>
@@ -47,7 +47,8 @@ Quat q_axis_angle(Vec3 axis, float rad)
     return q_norm({cosf(half), axis.x * s, axis.y * s, axis.z * s});
 }
 
-enum class SyntheticSpell { WAVE, LUMOS_UP, NOX_DOWN, CIRCLE_CCW, EXPELLIARMUS };
+// Simple shapes that exercise the normalizer (not the wand's spells).
+enum class SyntheticSpell { WAVE, STROKE_UP, STROKE_DOWN, CIRCLE_CCW, RIGHT_ANGLE };
 
 // Evaluates a parametric 2D spell angle (theta_x, theta_z) in radians for u in [0, 1]
 void eval_spell_angles(SyntheticSpell spell, float u, float amp_rad, float *tx, float *tz)
@@ -58,11 +59,11 @@ void eval_spell_angles(SyntheticSpell spell, float u, float amp_rad, float *tx, 
         *tx = amp_rad * (2.0f * u - 1.0f);
         *tz = amp_rad * 0.65f * sinf(2.0f * kPi * u);
         break;
-    case SyntheticSpell::LUMOS_UP:
+    case SyntheticSpell::STROKE_UP:
         *tx = 0.0f;
         *tz = amp_rad * (2.0f * u - 1.0f);
         break;
-    case SyntheticSpell::NOX_DOWN:
+    case SyntheticSpell::STROKE_DOWN:
         *tx = 0.0f;
         *tz = amp_rad * (1.0f - 2.0f * u);
         break;
@@ -70,7 +71,7 @@ void eval_spell_angles(SyntheticSpell spell, float u, float amp_rad, float *tx, 
         *tx = amp_rad * cosf(2.0f * kPi * u);
         *tz = amp_rad * sinf(2.0f * kPi * u);
         break;
-    case SyntheticSpell::EXPELLIARMUS:
+    case SyntheticSpell::RIGHT_ANGLE:
         if (u < 0.5f)
         {
             float s = u * 2.0f;
@@ -312,24 +313,24 @@ int main()
         }
     }
 
-    // 4. Spell separability: Lumos UP vs Nox DOWN must have opposite dz tangents
+    // 4. Direction: an upward and a downward stroke must have opposite dz tangents
     {
-        GestureWindow lumos{}, nox{};
-        auto lumos_raw = synthesize_spell(SyntheticSpell::LUMOS_UP, 30.0f, 10.0f, 90.0f, 30.0f, 0.35f, 30, false);
-        auto nox_raw   = synthesize_spell(SyntheticSpell::NOX_DOWN, 140.0f, -10.0f, -45.0f, 60.0f, 0.35f, 30, true);
+        GestureWindow up{}, down{};
+        auto up_raw = synthesize_spell(SyntheticSpell::STROKE_UP, 30.0f, 10.0f, 90.0f, 30.0f, 0.35f, 30, false);
+        auto down_raw   = synthesize_spell(SyntheticSpell::STROKE_DOWN, 140.0f, -10.0f, -45.0f, 60.0f, 0.35f, 30, true);
 
-        int nl = normalize_raw_gesture(lumos_raw.data(), (int)lumos_raw.size(), 20, &lumos);
-        int nn = normalize_raw_gesture(nox_raw.data(), (int)nox_raw.size(), 20, &nox);
-        if (nl != 64 || nn != 64 || lumos.samples[32].dz < 0.95f || nox.samples[32].dz > -0.95f)
+        int nl = normalize_raw_gesture(up_raw.data(), (int)up_raw.size(), 20, &up);
+        int nn = normalize_raw_gesture(down_raw.data(), (int)down_raw.size(), 20, &down);
+        if (nl != 64 || nn != 64 || up.samples[32].dz < 0.95f || down.samples[32].dz > -0.95f)
         {
-            fprintf(stderr, "FAIL [lumos_vs_nox]: lumos.dz=%.3f nox.dz=%.3f\n",
-                    lumos.samples[32].dz, nox.samples[32].dz);
+            fprintf(stderr, "FAIL [up_vs_down]: up.dz=%.3f down.dz=%.3f\n",
+                    up.samples[32].dz, down.samples[32].dz);
             failures++;
         }
         else
         {
-            printf("PASS [lumos_vs_nox]: lumos.dz=+%.3f vs nox.dz=%.3f\n",
-                   lumos.samples[32].dz, nox.samples[32].dz);
+            printf("PASS [up_vs_down]: up.dz=+%.3f vs down.dz=%.3f\n",
+                   up.samples[32].dz, down.samples[32].dz);
         }
     }
 

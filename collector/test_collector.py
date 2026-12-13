@@ -243,7 +243,7 @@ class CollectorTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((folder / "captures" / "0001.json").exists())
 
         # Progress is saved with the person
-        r = await self.client.patch(f"/api/people/{person['id']}", json={"progress": {"lumos": 3}, "points": 5})
+        r = await self.client.patch(f"/api/people/{person['id']}", json={"progress": {"alohomora": 3}, "points": 5})
         self.assertEqual((await r.json())["points"], 5)
 
         # Admin: download, then delete

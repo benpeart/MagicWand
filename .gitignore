@@ -14,6 +14,13 @@ secure_boot_signing_key.pem
 # Power log data collected by tools/power_log.py (docs/build_and_test.md)
 power_log.csv
 
+# Recordings of people: training captures (data/raw) and data-collection sessions
+# copied from the server (data/sessions). Never commit them.
+data/
+
+# Python caches
+__pycache__/
+
 # Data-collection server: secrets and local data
 collector/.env
 collector/data/

@@ -10,7 +10,7 @@ extern "C" {
  * @brief Start the Wi-Fi training-data capture task on Core 0.
  *
  * Uses the shared wifi_mgr connection and sends each capture (accepted or
- * rejected) to the capture server (data/wifi_capture_gestures.py) over one TCP
+ * rejected) to the capture server (tools/capture_server.py) over one TCP
  * connection, or to the data-collection server when one is set
  * (collector_link.h): a JSON document (format 2) with the raw IMU readings, the
  * normalized 64x4 spell, and the firmware, IMU and settings that produced it.

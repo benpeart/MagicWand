@@ -33,6 +33,10 @@ const CHIMES = {
   point: () => { tone(880, 0, 0.12); tone(1175, 0.08, 0.2); },
   oops: () => tone(220, 0, 0.3, "sawtooth", 0.08),
   badge: () => [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.12, 0.4, "triangle")),
+  // Quiet clicks when the wand starts and stops recording. From the PC, not the
+  // wand: the wand's motor would shake the IMU in the middle of the spell.
+  tick: () => tone(1800, 0, 0.03, "square", 0.05),
+  tock: () => tone(1200, 0, 0.03, "square", 0.05),
 };
 
 export function chime(name) {

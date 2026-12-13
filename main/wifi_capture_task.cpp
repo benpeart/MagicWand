@@ -4,7 +4,7 @@
 #include "collector_link.h"
 #include "wifi_mgr.h"
 #include "wand_settings.h"
-#include "led_status.h"
+#include "spell_feedback.h"
 #include "queues.h"
 #include "data_types.h"
 #include "gesture_task.h"
@@ -214,7 +214,7 @@ static const char *status_str(uint8_t status)
     }
 }
 
-// One capture as a JSON document (format 2; data/wifi_capture_gestures.py):
+// One capture as a JSON document (format 2; tools/capture_server.py):
 // firmware and IMU identity, the settings that shaped it, the wand's result
 // and normalized spell, and the raw readings it came from. Sent to the
 // data-collection server when it is set (collector_link.h), otherwise to the
@@ -338,18 +338,19 @@ static void wifi_capture_task(void *arg)
 
             // Rejected captures already flashed red in gesture_task. A spell cut off by
             // the time limit is still sent (its readings are useful) but shows red: its
-            // end is missing, so it didn't work as cast.
+            // end is missing, so it didn't work as cast. (Capture builds show the
+            // status lights, so the person recording sees what was kept.)
             if (ok)
             {
                 ESP_LOGI(TAG, "Uploaded %s capture (%u raw readings) to %s",
                          !spell ? "rejected" : cut_off ? "cut-off spell" : "spell",
                          raw_count, collector_link_enabled() ? "the data-collection server" : server_host);
                 if (spell)
-                    led_status_flash(cut_off ? WAND_LED_ERROR : WAND_LED_SUCCESS, cut_off ? 450 : 400);
+                    spell_feedback_capture_delivered(!cut_off);
             }
             else if (spell)
             {
-                led_status_flash(WAND_LED_ERROR, 450);
+                spell_feedback_capture_delivered(false);
             }
         }
     }

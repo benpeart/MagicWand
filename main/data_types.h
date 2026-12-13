@@ -96,40 +96,38 @@ typedef struct
 } GestureWindow;
 
 // =========================================================================
-// Recognized Spell Classes (8 Core + 2 Optional + Negative/None)
+// Spells: the model's output classes
 // =========================================================================
-// Ensure your TFLite model output indices match this enum ordering (index 0 = negative/none).
+// Class 0 is "not a spell"; the rest follow "order" in collector/static/spells.json,
+// which defines each spell's shape and is what training reads. The two lists must
+// match (checked by test/test_spell_list_host.cpp). The spells were chosen so that
+// handling motions and the other spells don't look like them
+// (docs/spell_detection_design.md, Spell Vocabulary).
 typedef enum
 {
-    GESTURE_NONE = 0,
-    GESTURE_LUMOS,              // Straight vertical UP
-    GESTURE_NOX,                // Straight vertical DOWN
-    GESTURE_AVADA_KEDAVRA,      // Lightning bolt
-    GESTURE_ARRESTO_MOMENTUM,   // Tall 'M'
-    GESTURE_APARECIUM,          // Closed triangle
-    GESTURE_EXPECTO_PATRONUM,   // CCW circle
-    GESTURE_WINGARDIUM_LEVIOSA, // Wave left to right, ending with a flick down
-    GESTURE_EXPELLIARMUS,       // Crisp '┐' right-then-down corner
-    GESTURE_RIDDIKULUS,         // Optional #9: horizontal flat trough
-    GESTURE_MORSMORDE,          // Optional #10: vertical self-crossing teardrop loop
+    GESTURE_NONE = 0,             // Not a spell: handling, positioning moves, other shapes
+    GESTURE_EXPECTO_PATRONUM,     // Counter-clockwise circle
+    GESTURE_AVADA_KEDAVRA,        // Lightning bolt, top to bottom, wide zigzags
+    GESTURE_ARRESTO_MOMENTUM,     // Tall M, left to right
+    GESTURE_ALOHOMORA,            // Clockwise circle, then straight down through it
+    GESTURE_PETRIFICUS_TOTALUS,   // Small loop, across to the right, short stroke down
+    GESTURE_SPECIALIS_REVELIO,    // Clockwise spiral from the centre outward
     GESTURE_COUNT
 } GestureType;
 
+// The spell's name as Home Assistant and the training data know it.
 static inline const char *gesture_type_to_string(GestureType g)
 {
     switch (g)
     {
-    case GESTURE_LUMOS:              return "lumos";
-    case GESTURE_NOX:                return "nox";
+    case GESTURE_EXPECTO_PATRONUM:   return "expecto_patronum";
     case GESTURE_AVADA_KEDAVRA:      return "avada_kedavra";
     case GESTURE_ARRESTO_MOMENTUM:   return "arresto_momentum";
-    case GESTURE_APARECIUM:          return "aparecium";
-    case GESTURE_EXPECTO_PATRONUM:   return "expecto_patronum";
-    case GESTURE_WINGARDIUM_LEVIOSA: return "wingardium_leviosa";
-    case GESTURE_EXPELLIARMUS:       return "expelliarmus";
-    case GESTURE_RIDDIKULUS:         return "riddikulus";
-    case GESTURE_MORSMORDE:          return "morsmorde";
+    case GESTURE_ALOHOMORA:          return "alohomora";
+    case GESTURE_PETRIFICUS_TOTALUS: return "petrificus_totalus";
+    case GESTURE_SPECIALIS_REVELIO:  return "specialis_revelio";
     case GESTURE_NONE:
+    case GESTURE_COUNT:
     default:                         return "none";
     }
 }

@@ -21,12 +21,13 @@ extern "C" {
  *      Doc 1000-4044; stationary gyro bias updates automatically at rest.
  *   2. Gates motion detection with a software-only arming pipeline:
  *        - SETTLING: after leaving ON_TABLE or waking from deep sleep, requires
- *          250 ms of handheld stillness so lifting the wand never triggers a spell.
- *        - Aiming-cone filter: ignores motion when wand pitch is outside
- *          [-45 deg, +65 deg] from horizontal.
+ *          180 ms of handheld stillness inside the aiming cone, so lifting the
+ *          wand never triggers a spell.
+ *        - Aiming-cone filter: ignores motion that began with the wand pitch
+ *          outside [-45 deg, +65 deg] from horizontal.
  *   3. Segments active spells using combined accel+gyro energy hysteresis
- *      (MIN_GESTURE_MS = 200 ms, zero-lag completion). The same 250 ms of
- *      stillness that arms the wand ends a spell and arms the next one.
+ *      (MIN_GESTURE_MS = 200 ms, zero-lag completion). 180 ms of stillness
+ *      (relative to the spell's peak energy) ends a spell and arms the next one.
  *   4. Normalizes each capture into a 64-sample, 4-channel (x_norm, z_norm,
  *      dx, dz) arc-length resampled GestureWindow and passes its pointer
  *      zero-copy via g_fusion_queue.

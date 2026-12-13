@@ -30,7 +30,7 @@ import sys
 import time
 
 MILESTONES = ["app_main", "imu_init", "imu_up", "reports_on", "first_report",
-              "quat_valid", "armable", "armed", "wifi_up", "mqtt_up"]
+              "quat_valid", "armable", "off_table", "aimed", "armed", "wifi_up", "mqtt_up"]
 
 
 class Mqtt:
@@ -182,7 +182,7 @@ def main():
             rows.append((r, rel))
             imu_ms = (r["imu_up"] - r["imu_init"]) if r.get("imu_up") and r.get("imu_init") else None
             imu = "?" if imu_ms is None else f"{imu_ms:.0f} ms ({'resumed' if imu_ms < 50 else 'RESET'})"
-            shown = "  ".join(f"{k}={rel[k]:.0f}" for k in ("first_report", "armed", "wifi_up", "mqtt_up")
+            shown = "  ".join(f"{k}={rel[k]:.0f}" for k in ("first_report", "off_table", "aimed", "armed", "wifi_up", "mqtt_up")
                               if rel.get(k) is not None)
             print(f"wake {len(rows):3d}: slept {r.get('slept_s', 0):.0f} s  IMU start {imu}  {shown}", flush=True)
     else:

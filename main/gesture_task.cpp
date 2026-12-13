@@ -18,6 +18,7 @@
 #include "gesture_task.h"
 #include "led_status.h"
 #include "haptic.h"
+#include "spell_feedback.h"
 #include "battery_fg.h"
 #include "battery_guard.h"
 #include "ota_update.h"
@@ -50,16 +51,32 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 #define SMOOTH_ALPHA            0.25f
 
 // Segmentation & software-only arming parameters
-// "Still" (energy below MOVING_STOP_THRESH for STILL_MS) means the same
-// everywhere: it arms the wand after a pickup, and it ends a spell, which
-// arms it for the next one. Back-to-back spells need just that one pause.
-#define STILL_MS                250
-#define MIN_GESTURE_MS          200   // Allows crisp Lumos / Nox / Expelliarmus flicks
+// "Still" (energy below MOVING_STOP_THRESH for STILL_MS) arms the wand after a
+// pickup, and ends a spell, which arms it for the next one. Back-to-back spells
+// need just that one pause. The longest pause inside a good cast so far was
+// 130 ms (docs/spell_detection_design.md §7).
+#define STILL_MS                180
+// Within a spell, "still" is relative: below STOP_REL x the spell's peak energy
+// (or MOVING_STOP_THRESH, if higher). Easing the wand back slowly after a fast
+// spell is still next to it, so the spell ends there instead of running into
+// MAX_GESTURE_MS and being cut off.
+#define STOP_REL                0.15f
+#define MIN_GESTURE_MS          200   // Shorter motions are taps and twitches, not spells
 #define MAX_GESTURE_MS          GESTURE_MS
 
-// Aiming-cone pitch gate (degrees relative to horizontal world plane)
+// Aiming-cone pitch gate (degrees relative to horizontal world plane). It is
+// checked where the motion began (the last still reading), not where the energy
+// crosses MOVING_START_THRESH mid-swing, so moving the wand into position from
+// outside the cone isn't a spell.
 #define AIM_PITCH_MIN_DEG      (-45.0f)
 #define AIM_PITCH_MAX_DEG      (+65.0f)
+
+// The wand arms only when held still within these pitch limits ("ready"), so
+// after a spell that ends outside them, bringing the wand back is just the way
+// back. These two rules handle positioning moves (docs/spell_detection_design.md
+// §7); tools/tune_detection.py --search rules tunes the limits on recorded sessions.
+#define READY_PITCH_MIN_DEG    AIM_PITCH_MIN_DEG
+#define READY_PITCH_MAX_DEG    AIM_PITCH_MAX_DEG
 
 // BNO085 pins (main/Kconfig.projbuild, "IMU (BNO085) pins")
 #define WAND_BNO_SCLK_GPIO      static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_SCLK)
@@ -143,6 +160,14 @@ static const char *imu_accuracy_str(uint8_t a)
     case 3: return "HIGH";
     default: return "UNDEFINED";
     }
+}
+
+// The BNO085 classes the wand as off the table (in hand). Until its first
+// classification after a boot (UNKNOWN / UNDEFINED) the wand may well be lying
+// on the table, so it must not arm then.
+static bool stability_in_hand(ImuStability s)
+{
+    return s == ImuStability::STATIONARY || s == ImuStability::STABLE || s == ImuStability::MOTION;
 }
 
 static const char *imu_stability_str(ImuStability s)
@@ -613,9 +638,9 @@ static void enter_low_battery_shutdown(bool imu_running)
 // Sends one capture downstream: the raw readings from RAW_PREROLL_MS before the
 // trigger to now, and (unless too_short) the normalized spell. Rejected
 // captures go too, marked: the capture server keeps them, the recognizer
-// drops them. Every rejected capture flashes red here, so each spell attempt
-// ends with green or red. cut_off: the spell hit the time (or buffer) limit,
-// so its end may be missing.
+// drops them (they were not casts, so in everyday use nothing shows; with the
+// status lights on they blink red). cut_off: the spell hit the time (or
+// buffer) limit, so its end may be missing.
 static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int64_t gesture_start_ts,
                                      bool too_short, bool cut_off)
 {
@@ -634,7 +659,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     if (!win)
     {
         ESP_LOGW(TAG, "No free GestureWindow slots (downstream busy); dropping capture");
-        led_status_flash(WAND_LED_ERROR, 450);
+        spell_feedback_capture_rejected();
         return;
     }
 
@@ -660,7 +685,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     if (too_short)
     {
         win->status = CAPTURE_TOO_SHORT;
-        led_status_flash(WAND_LED_ERROR, 450);
+        spell_feedback_capture_rejected();
     }
     else
     {
@@ -679,7 +704,7 @@ static void process_and_emit_gesture(int samples_since_trigger, int64_t now, int
     {
         ESP_LOGI(TAG, "Gesture rejected by normalizer (arc < %.2f rad or degenerate, raw=%d)",
                  MIN_GESTURE_ARC_RAD, norm_count);
-        led_status_flash(WAND_LED_ERROR, 450);
+        spell_feedback_capture_rejected();
         wand_stats_spell_rejected();
     }
 
@@ -696,15 +721,17 @@ size_t gesture_capture_settings_json(char *buf, size_t len)
 {
     const int n = snprintf(buf, len,
         "\"imu_rate_hz\":%d,\"pre_trigger_ms\":%d,\"raw_preroll_ms\":%d,\"max_gesture_ms\":%d,"
-        "\"post_padding_ms\":%d,\"min_gesture_ms\":%d,\"still_ms\":%d,"
+        "\"post_padding_ms\":%d,\"min_gesture_ms\":%d,\"still_ms\":%d,\"stop_rel\":%.3f,"
         "\"moving_start_thresh\":%.3f,\"moving_stop_thresh\":%.3f,\"smooth_alpha\":%.3f,"
-        "\"aim_pitch_min_deg\":%.1f,\"aim_pitch_max_deg\":%.1f,"
+        "\"aim_pitch_min_deg\":%.1f,\"aim_pitch_max_deg\":%.1f,\"aim_at_onset\":1,"
+        "\"ready_pitch_min_deg\":%.1f,\"ready_pitch_max_deg\":%.1f,"
         "\"motion_accel_ref_mps2\":%.3f,\"motion_gyro_ref_radps\":%.3f,"
         "\"trim_margin_ms\":%d,\"trim_energy_thresh\":%.3f,\"min_gesture_arc_rad\":%.3f,"
         "\"tip_rms_floor_rad\":%.3f,\"shaft_axis\":[%.3f,%.3f,%.3f],\"samples\":%d",
         IMU_RATE_HZ, PRE_TRIGGER_MS, RAW_PREROLL_MS, MAX_GESTURE_MS, POST_PADDING_MS, MIN_GESTURE_MS,
-        STILL_MS, (double)MOVING_START_THRESH, (double)MOVING_STOP_THRESH, (double)SMOOTH_ALPHA,
-        (double)AIM_PITCH_MIN_DEG, (double)AIM_PITCH_MAX_DEG, (double)MOTION_ACCEL_REF_MPS2,
+        STILL_MS, (double)STOP_REL, (double)MOVING_START_THRESH, (double)MOVING_STOP_THRESH, (double)SMOOTH_ALPHA,
+        (double)AIM_PITCH_MIN_DEG, (double)AIM_PITCH_MAX_DEG, (double)READY_PITCH_MIN_DEG,
+        (double)READY_PITCH_MAX_DEG, (double)MOTION_ACCEL_REF_MPS2,
         (double)MOTION_GYRO_REF_RADPS, TRIM_MARGIN_MS, (double)TRIM_ENERGY_THRESH,
         (double)MIN_GESTURE_ARC_RAD, (double)TIP_RMS_FLOOR_RAD, (double)WAND_SHAFT_AXIS_X,
         (double)WAND_SHAFT_AXIS_Y, (double)WAND_SHAFT_AXIS_Z, INFERENCE_WINDOW_SAMPLES);
@@ -716,11 +743,13 @@ size_t gesture_capture_settings_json(char *buf, size_t len)
 // =========================================================================
 enum class GestureState
 {
-    SETTLING,   // Just picked up from table or booted; waiting for brief handheld pause
+    SETTLING,   // Just picked up from table or booted; waiting to be held still, ready
     IDLE,       // Armed and ready for spell motion
-    ACTIVE,     // Motion detected inside aiming cone; collecting samples
+    ACTIVE,     // Motion that began inside the aiming cone; collecting samples
     COMPLETING, // Max duration hit while still moving; collecting brief tail
-    COOLDOWN    // A spell cut off mid-motion (length limit): waiting for a still pause to re-arm
+    COOLDOWN    // After a spell that ended outside the ready limits or was cut off mid-motion
+                // (length limit), or while a spell's effect plays (its vibration shakes the
+                // IMU): waiting to be held still, ready, to re-arm
 };
 
 static void gesture_task(void *arg)
@@ -738,6 +767,8 @@ static void gesture_task(void *arg)
     int64_t armable_still_start_ts = 0; // boot profile: settle timing that ignores ON_TABLE
     bool first_report = true;
     float smoothed_motion_energy = 0.0f;
+    float still_pitch_deg = 0.0f; // Pitch at the last still reading: where a motion began
+    float spell_peak_energy = 0.0f; // Highest smoothed energy since the spell started
 
     int samples_since_trigger = 0;
     bool imu_ready = false;
@@ -921,6 +952,20 @@ static void gesture_task(void *arg)
         const bool motion_above_start = (smoothed_motion_energy > MOVING_START_THRESH);
         const bool motion_below_stop  = (smoothed_motion_energy < MOVING_STOP_THRESH);
 
+        const float pitch_deg = compute_wand_pitch_deg(s.qw, s.qx, s.qy, s.qz);
+        const bool ready_pitch = (pitch_deg >= READY_PITCH_MIN_DEG && pitch_deg <= READY_PITCH_MAX_DEG);
+        if (motion_below_stop)
+            still_pitch_deg = pitch_deg;
+
+        // Boot profile: when the wand was first in hand, and first in hand
+        // pointing forward, so a slow arm can be split into its causes.
+        if (stability_in_hand(stability))
+        {
+            boot_profile_mark(BP_OFF_TABLE);
+            if (ready_pitch)
+                boot_profile_mark(BP_AIMED);
+        }
+
         // Boot profile: when the wand could first have armed if it were in hand
         // (the same settle as SETTLING, without the ON_TABLE condition), so wake
         // time can be measured with the wand lying on a desk.
@@ -946,7 +991,7 @@ static void gesture_task(void *arg)
         {
         case GestureState::SETTLING:
         {
-            if (motion_below_stop && stability != ImuStability::ON_TABLE)
+            if (motion_below_stop && ready_pitch && stability_in_hand(stability))
             {
                 if (settle_still_start_ts == 0)
                     settle_still_start_ts = now;
@@ -954,6 +999,7 @@ static void gesture_task(void *arg)
                          ring_count >= PRE_TRIGGER_SAMPLES)
                 {
                     boot_profile_mark(BP_ARMED);
+                    ha_task_notify_diag_changed(); // The boot profile of a pickup waits for this
                     ESP_LOGI(TAG, "Settled -> IDLE (armed)");
                     state = GestureState::IDLE;
                     led_status_set(WAND_LED_ARMED);
@@ -976,22 +1022,30 @@ static void gesture_task(void *arg)
                 break;
             }
 
+            if (spell_feedback_blocks_motion())
+            {
+                state = GestureState::COOLDOWN;
+                cooldown_still_start_ts = 0;
+                led_status_set(WAND_LED_WAKING);
+                break;
+            }
+
             if (motion_above_start && ring_count >= PRE_TRIGGER_SAMPLES)
             {
-                float pitch_deg = compute_wand_pitch_deg(s.qw, s.qx, s.qy, s.qz);
-                if (pitch_deg < AIM_PITCH_MIN_DEG || pitch_deg > AIM_PITCH_MAX_DEG)
+                if (still_pitch_deg < AIM_PITCH_MIN_DEG || still_pitch_deg > AIM_PITCH_MAX_DEG)
                 {
-                    ESP_LOGD(TAG, "Motion ignored outside aiming cone (pitch=%.1f deg)", pitch_deg);
+                    ESP_LOGD(TAG, "Motion ignored: began outside aiming cone (pitch=%.1f deg)", still_pitch_deg);
                     break;
                 }
 
-                ESP_LOGI(TAG, "IDLE -> ACTIVE (energy=%.2f, pitch=%.1f deg)",
-                         smoothed_motion_energy, pitch_deg);
+                ESP_LOGI(TAG, "IDLE -> ACTIVE (energy=%.2f, pitch=%.1f deg, began at %.1f deg)",
+                         smoothed_motion_energy, pitch_deg, still_pitch_deg);
                 state = GestureState::ACTIVE;
                 wifi_mgr_set_app_busy(true); // Defer roaming scans until the spell is done
                 gesture_start_ts = now;
                 stillness_start_ts = 0;
                 samples_since_trigger = 0;
+                spell_peak_energy = smoothed_motion_energy;
                 led_status_set(WAND_LED_ACTIVE);
             }
             break;
@@ -1000,8 +1054,9 @@ static void gesture_task(void *arg)
         case GestureState::ACTIVE:
         {
             samples_since_trigger++;
+            spell_peak_energy = fmaxf(spell_peak_energy, smoothed_motion_energy);
 
-            if (motion_below_stop)
+            if (smoothed_motion_energy < fmaxf(MOVING_STOP_THRESH, STOP_REL * spell_peak_energy))
             {
                 if (stillness_start_ts == 0)
                     stillness_start_ts = now;
@@ -1038,11 +1093,21 @@ static void gesture_task(void *arg)
                 }
                 else if (stillness_exceeded)
                 {
-                    // The pause that ended this spell also arms the next one.
+                    // The pause that ended this spell also arms the next one, if the
+                    // wand is ready; otherwise it waits to be brought back.
                     process_and_emit_gesture(samples_since_trigger, now, gesture_start_ts, false, false);
                     wifi_mgr_set_app_busy(false);
-                    state = GestureState::IDLE;
-                    led_status_set(WAND_LED_ARMED);
+                    if (ready_pitch)
+                    {
+                        state = GestureState::IDLE;
+                        led_status_set(WAND_LED_ARMED);
+                    }
+                    else
+                    {
+                        state = GestureState::COOLDOWN;
+                        cooldown_still_start_ts = 0;
+                        led_status_set(WAND_LED_WAKING);
+                    }
                 }
                 else
                 {
@@ -1073,11 +1138,12 @@ static void gesture_task(void *arg)
 
         case GestureState::COOLDOWN:
         {
-            if (motion_below_stop)
+            if (motion_below_stop && ready_pitch)
             {
                 if (cooldown_still_start_ts == 0)
                     cooldown_still_start_ts = now;
-                else if ((now - cooldown_still_start_ts) >= (int64_t)STILL_MS * 1000LL)
+                else if ((now - cooldown_still_start_ts) >= (int64_t)STILL_MS * 1000LL &&
+                         !spell_feedback_blocks_motion())
                 {
                     ESP_LOGD(TAG, "COOLDOWN -> IDLE");
                     state = GestureState::IDLE;

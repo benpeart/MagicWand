@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-wifi_capture_gestures.py
+capture_server.py
 
 Receives captures from the wand over TCP (main/wifi_capture_task.cpp, capture
 mode), plots each one, and saves the ones you accept as training data:
@@ -24,9 +24,13 @@ readings. The raw sample timing is checked too (100 Hz, no lost reports).
 
 Usage:
   Training capture:
-    python data/wifi_capture_gestures.py
+    python tools/capture_server.py
   Live plotting only (nothing saved):
-    python data/wifi_capture_gestures.py --verify-only
+    python tools/capture_server.py --verify-only
+
+Labels are the spells in collector/static/spells.json (training/spells.py)
+and "negative" for motions that are not spells. Documentation:
+tools/capture_server.md
 """
 
 import argparse
@@ -47,22 +51,13 @@ import numpy as np
 REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "training"))
 import wand_capture  # noqa: E402
+import spells  # noqa: E402
 
 BASE_DIR = Path("data/raw")
 SOCKET_TIMEOUT = 10.0
 GUI_POLL_S = 0.1  # how often the plot window gets to repaint while waiting for a cast
 
-RECOMMENDED_LABELS = [
-    "negative",
-    "lumos",
-    "nox",
-    "avada_kedavra",
-    "arresto_momentum",
-    "aparecium",
-    "expecto_patronum",
-    "wingardium_leviosa",
-    "expelliarmus",
-]
+RECOMMENDED_LABELS = spells.CLASS_ORDER
 
 plt.ion()
 _gesture_fig = None
@@ -123,9 +118,6 @@ def receive_capture(sock: socket.socket) -> Optional[dict]:
         cap = json.loads(b"".join(chunks).split(b"\n", 1)[0].decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         print(f"INVALID capture ({exc}). Is the wand running firmware that sends format 2?")
-        return None
-    if "record_size" in cap:
-        print("Ignored a raw IMU stream (MQTT raw_stream): that's for tools/coach_detection.py.")
         return None
     if cap.get("format") != 2:
         print(f"INVALID capture: format {cap.get('format')}, expected 2")

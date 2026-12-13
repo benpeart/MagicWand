@@ -1,9 +1,9 @@
 // =========================================================================
 // Wand status LED controller
 //
-// What: turns abstract wand states (armed, casting, spell OK, ...) into RGB
-// colors/animations on whatever LED hardware this build has, selected in
-// menuconfig -> "Magic Wand Hardware":
+// What: turns abstract wand states (armed, casting, ...) and spell effects
+// into RGB colors/animations on whatever LED hardware this build has, selected
+// in menuconfig -> "Magic Wand Hardware":
 //   * LP5813         - custom PCB: TI LP5813 boost + matrix driver, 1-4 RGB LEDs
 //   * OMGS3_ONBOARD  - the OMGS3 module's own addressable LED (prototype)
 //   * GPIO_PWM       - plain LEDs on three GPIOs via LEDC PWM
@@ -12,7 +12,8 @@
 // Why it is structured this way:
 //   * Callers only ever say *what* the wand is doing; each backend implements
 //     the same four hw_* hooks, so the prototype and the PCB share all state
-//     logic and colors.
+//     logic and colors. Effects are drawn for four shaft positions and folded
+//     onto however many LEDs the backend has.
 //   * Battery life drives the design: static states let the task block forever
 //     (no periodic wakeups during Auto Light-Sleep), LED pins stay driven through
 //     light sleep so glows don't flicker, and before deep sleep everything is
@@ -58,8 +59,8 @@ static const char *TAG = "led_status";
 #define LED_TASK_STACK    (3 * 1024)
 #define LED_TICK_MS       30
 
-// Three layers of state, highest priority first: a short-lived "flash"
-// notification (success/error) that expires on its own; an
+// Four layers, highest priority first: a spell "effect" animation; a short-lived
+// "flash" notification (success/error) that expires on its own; an
 // "overlay" for a long-running mode owned by another module (setup portal open,
 // IMU calibrating) that shows until cleared; and the persistent "base" state
 // (what the gesture pipeline is doing). Separate layers let the Wi-Fi supervisor
@@ -71,6 +72,11 @@ static WandLedState s_base_state = WAND_LED_OFF;
 static WandLedState s_overlay_state = WAND_LED_OFF;
 static WandLedState s_flash_state = WAND_LED_OFF;
 static int64_t s_flash_until_us = 0;
+static LedEffectRenderFn s_effect_fn = NULL;
+static int64_t s_effect_start_us = 0;
+static int64_t s_effect_until_us = 0;
+// Off: the WAKING / ARMED / ACTIVE status lights render dark.
+static bool s_status_lights = false;
 // Battery low: WAND_LED_WAKING blinks instead of glowing steadily.
 static bool s_low_battery = false;
 // Once set (just before deep sleep) the LEDs must stay off: later state requests
@@ -97,14 +103,15 @@ static const gpio_num_t s_pwm_pins[3] = {
 #define WAND_LED_ACTIVE_LOW 0
 #endif
 static bool s_hw_ready = false;
+#define HW_LED_COUNT 1
 
 // Shows one color (0-255 per channel). Active-low wiring is handled here so the
 // state renderer never needs to know how the LED is wired.
-static void hw_set_rgb(uint8_t r, uint8_t g, uint8_t b)
+static void hw_show(const LedRgb *leds)
 {
     if (!s_hw_ready)
         return;
-    const uint8_t vals[3] = {r, g, b};
+    const uint8_t vals[3] = {leds[0].r, leds[0].g, leds[0].b};
     for (int ch = 0; ch < 3; ch++)
     {
         uint32_t duty = WAND_LED_ACTIVE_LOW ? (255u - vals[ch]) : vals[ch];
@@ -199,6 +206,7 @@ static bool s_led_powered = false;
 static uint8_t s_shown_rgb[3] = {0, 0, 0};
 static int64_t s_last_frame_us = 0;
 static bool s_tx_error_logged = false;
+#define HW_LED_COUNT 1
 
 // Scales a state color by the configured brightness, keeping any non-zero
 // channel at least 1 so dim states (the ARMED glow) never disappear.
@@ -236,11 +244,11 @@ static esp_err_t onboard_send(const uint8_t rgb[3])
     return err;
 }
 
-static void hw_set_rgb(uint8_t r, uint8_t g, uint8_t b)
+static void hw_show(const LedRgb *leds)
 {
     if (!s_hw_ready)
         return;
-    const uint8_t rgb[3] = {onboard_scale(r), onboard_scale(g), onboard_scale(b)};
+    const uint8_t rgb[3] = {onboard_scale(leds[0].r), onboard_scale(leds[0].g), onboard_scale(leds[0].b)};
 
     if ((rgb[0] | rgb[1] | rgb[2]) == 0)
     {
@@ -358,7 +366,7 @@ static void hw_power_off(void)
 // sagging LiPo (constant brightness and color), its constant-current sinks
 // replace every resistor and MOSFET, its scan matrix drives up to 4 RGB LEDs
 // over only 4 traces (ideal for a thin shaft), and EN LOW shuts it down to 0.1 uA.
-// All LEDs show the same color, matching how the wand uses them.
+// Status states light every LED the same; effects set each LED (A = D1 = tip).
 
 // LP581x I2C framing (datasheet SNVSC74 section 7.5): address byte 1 carries the
 // 5-bit chip address, register bits 9:8 and R/W, so each 256-register page is a
@@ -384,6 +392,7 @@ static void hw_power_off(void)
 // OUT(k+1)/OUT(k+2)/OUT(k+3) mod 4. With the datasheet Table 7-1 naming this makes
 // dot index 0/1/2 of every LED = red/green/blue, so register offset = 3k + color.
 #define LP5813_LED_COUNT            CONFIG_WAND_LP5813_LED_COUNT
+#define HW_LED_COUNT                LP5813_LED_COUNT
 
 static constexpr gpio_num_t LP5813_EN_GPIO = static_cast<gpio_num_t>(CONFIG_WAND_LP5813_EN_GPIO);
 static i2c_master_dev_handle_t s_lp_page[4] = {NULL, NULL, NULL, NULL};
@@ -425,19 +434,19 @@ static void lp5813_en_set(int level)
     gpio_set_level(LP5813_EN_GPIO, level);
 }
 
-// Shows one color on every populated LED. Only brightness (PWM) changes here;
-// the per-color current set at init stays fixed, so white balance is preserved
-// at every brightness level.
-static void hw_set_rgb(uint8_t r, uint8_t g, uint8_t b)
+// Shows a color on each populated LED, in one burst so they change together.
+// Only brightness (PWM) changes here; the per-color current set at init stays
+// fixed, so white balance is preserved at every brightness level.
+static void hw_show(const LedRgb *leds)
 {
     if (!s_hw_ready)
         return;
     uint8_t pwm[3 * LP5813_LED_COUNT];
     for (int k = 0; k < LP5813_LED_COUNT; k++)
     {
-        pwm[3 * k + 0] = r;
-        pwm[3 * k + 1] = g;
-        pwm[3 * k + 2] = b;
+        pwm[3 * k + 0] = leds[k].r;
+        pwm[3 * k + 1] = leds[k].g;
+        pwm[3 * k + 2] = leds[k].b;
     }
     esp_err_t err = lp5813_write(LP5813_REG_MANUAL_PWM_A0, pwm, sizeof(pwm));
     if (err != ESP_OK)
@@ -590,7 +599,8 @@ static void hw_power_off(void)
 {
     if (s_hw_ready)
     {
-        hw_set_rgb(0, 0, 0);
+        const LedRgb dark[LP5813_LED_COUNT] = {};
+        hw_show(dark);
         lp5813_write_u8(LP5813_REG_CHIP_EN, 0x00);
     }
     // EN LOW = 0.1 uA shutdown with VOUT disconnected from VBAT. Held through deep
@@ -605,7 +615,8 @@ static void hw_power_off(void)
 // =========================================================================
 #else
 
-static void hw_set_rgb(uint8_t, uint8_t, uint8_t) {}
+#define HW_LED_COUNT 1
+static void hw_show(const LedRgb *) {}
 static void hw_init(void) { ESP_LOGI(TAG, "No status LED hardware configured (logical-only mode)"); }
 static void hw_protect_from_light_sleep(void) {}
 static void hw_power_off(void) {}
@@ -615,6 +626,41 @@ static void hw_power_off(void) {}
 // =========================================================================
 // State Rendering (backend-independent)
 // =========================================================================
+// One color on every LED.
+static void hw_set_rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    LedRgb leds[HW_LED_COUNT];
+    for (int k = 0; k < HW_LED_COUNT; k++)
+        leds[k] = {r, g, b};
+    hw_show(leds);
+}
+
+// An effect frame: position p lights LED p; positions past the last LED fold
+// onto it, each channel at its brightest.
+static void show_frame(const LedRgb pos[WAND_LED_POSITIONS])
+{
+    LedRgb leds[HW_LED_COUNT] = {};
+    for (int p = 0; p < WAND_LED_POSITIONS; p++)
+    {
+        LedRgb &led = leds[p < HW_LED_COUNT ? p : HW_LED_COUNT - 1];
+        if (pos[p].r > led.r)
+            led.r = pos[p].r;
+        if (pos[p].g > led.g)
+            led.g = pos[p].g;
+        if (pos[p].b > led.b)
+            led.b = pos[p].b;
+    }
+    hw_show(leds);
+}
+
+// The status lights render dark unless enabled; the low-battery blink always shows.
+static bool is_dark_status(WandLedState st)
+{
+    if (s_status_lights)
+        return false;
+    return st == WAND_LED_ARMED || st == WAND_LED_ACTIVE || (st == WAND_LED_WAKING && !s_low_battery);
+}
+
 // Static states are drawn once and the LED task then sleeps until something
 // changes; only animated states need periodic redraws (and CPU wakeups).
 static bool is_animated_state(WandLedState st)
@@ -635,16 +681,22 @@ static bool is_animated_state(WandLedState st)
 }
 
 // The single definition of what each wand state looks like, shared by every
-// backend (phase_ms = time since the state began, for animations). Everyday
-// states use traffic-light colors: yellow = wait, green = ready / it worked,
+// backend (phase_ms = time since the state began, for animations). The status
+// lights use traffic-light colors: yellow = wait, green = ready / it worked,
 // red = it didn't work, white = recording. Brightness levels are deliberately
-// modest: the LEDs are a large share of the awake battery budget, and the dim
-// ARMED glow is on for most of the time in hand.
+// modest: the LEDs are a large share of the awake battery budget, and with the
+// status lights on the dim ARMED glow is on for most of the time in hand.
 static void render_state(WandLedState st, uint32_t phase_ms)
 {
     // Smooth 0..1 sine wave helpers
     float breath_slow = 0.5f - 0.5f * cosf((float)(phase_ms % 2400u) * (2.0f * (float)M_PI / 2400.0f));
     float pulse_fast  = 0.5f - 0.5f * cosf((float)(phase_ms % 500u)  * (2.0f * (float)M_PI / 500.0f));
+
+    if (is_dark_status(st))
+    {
+        hw_set_rgb(0, 0, 0);
+        return;
+    }
 
     switch (st)
     {
@@ -706,15 +758,16 @@ static void render_state(WandLedState st, uint32_t phase_ms)
     }
 }
 
-// Owns all LED hardware writes. Decides whether a flash notification or the base
-// state is showing, redraws when it changes or is animating, then sleeps for
+// Owns all LED hardware writes. Decides which layer is showing (effect, flash,
+// overlay, base), redraws when it changes or is animating, then sleeps for
 // exactly as long as nothing can change: one animation frame, the remaining
-// flash time, or indefinitely until led_status_set()/flash() wakes it.
+// flash time, or indefinitely until a led_status_* call wakes it.
 static void led_status_task(void *arg)
 {
     uint32_t phase_ms = 0;
     WandLedState prev = (WandLedState)-1;
     bool prev_low = false;
+    bool prev_status_lights = false;
 
     for (;;)
     {
@@ -727,6 +780,19 @@ static void led_status_task(void *arg)
         int64_t now = esp_timer_get_time();
 
         xSemaphoreTake(s_led_lock, portMAX_DELAY);
+        if (s_effect_fn && now < s_effect_until_us)
+        {
+            LedRgb frame[WAND_LED_POSITIONS] = {};
+            s_effect_fn((uint32_t)((now - s_effect_start_us) / 1000LL), frame);
+            if (!s_powered_off)
+                show_frame(frame);
+            xSemaphoreGive(s_led_lock);
+            prev = (WandLedState)-1; // Redraw the state underneath when the effect ends
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(LED_TICK_MS));
+            continue;
+        }
+        s_effect_fn = NULL;
+
         bool in_flash = (now < s_flash_until_us);
         WandLedState active = in_flash                          ? s_flash_state
                               : (s_overlay_state != WAND_LED_OFF) ? s_overlay_state
@@ -735,11 +801,12 @@ static void led_status_task(void *arg)
         bool powered_off = s_powered_off;
         if (!powered_off)
         {
-            if (active != prev || s_low_battery != prev_low)
+            if (active != prev || s_low_battery != prev_low || s_status_lights != prev_status_lights)
             {
                 phase_ms = 0;
                 prev = active;
                 prev_low = s_low_battery;
+                prev_status_lights = s_status_lights;
                 render_state(active, phase_ms);
             }
             else if (is_animated_state(active))
@@ -819,6 +886,19 @@ void led_status_protect_from_light_sleep(void)
     hw_protect_from_light_sleep();
 }
 
+void led_status_set_status_lights(bool on)
+{
+    if (!s_led_lock || s_powered_off)
+        return;
+
+    xSemaphoreTake(s_led_lock, portMAX_DELAY);
+    s_status_lights = on;
+    xSemaphoreGive(s_led_lock);
+
+    if (s_led_task_hdl)
+        xTaskNotifyGive(s_led_task_hdl);
+}
+
 void led_status_set(WandLedState state)
 {
     if (!s_led_lock || s_powered_off)
@@ -884,6 +964,26 @@ void led_status_flash(WandLedState flash_state, uint32_t duration_ms)
         xTaskNotifyGive(s_led_task_hdl);
 }
 
+void led_status_play_effect(LedEffectRenderFn render, uint32_t duration_ms)
+{
+    if (!s_led_lock || s_powered_off || !render)
+        return;
+
+    xSemaphoreTake(s_led_lock, portMAX_DELAY);
+    s_effect_fn = render;
+    s_effect_start_us = esp_timer_get_time();
+    s_effect_until_us = s_effect_start_us + (int64_t)duration_ms * 1000LL;
+    xSemaphoreGive(s_led_lock);
+
+    if (s_led_task_hdl)
+        xTaskNotifyGive(s_led_task_hdl);
+}
+
+bool led_status_effect_playing(void)
+{
+    return esp_timer_get_time() < s_effect_until_us;
+}
+
 void led_status_power_off(void)
 {
     if (s_led_lock)
@@ -894,6 +994,7 @@ void led_status_power_off(void)
         s_base_state = WAND_LED_OFF;
         s_overlay_state = WAND_LED_OFF;
         s_flash_until_us = 0;
+        s_effect_until_us = 0;
         hw_power_off();
         xSemaphoreGive(s_led_lock);
     }

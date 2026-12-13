@@ -65,6 +65,7 @@ static void sleep_again(battery_guard_sleep_t kind)
         rtc_gpio_pullup_en(BNO_HINTN_GPIO);
     }
     battery_guard_arm(kind);
+    boot_profile_sleep_again();
     esp_deep_sleep_disable_rom_logging(); // Next wake only: the ROM's boot messages slow it
     esp_deep_sleep_start();
 }

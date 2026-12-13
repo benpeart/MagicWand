@@ -1,7 +1,7 @@
 """Reads wand captures and runs the wand's own spell normalizer on them.
 
 A capture (format 2) is one JSON file per cast, written by
-data/wifi_capture_gestures.py: the wand's identity and settings, its result
+tools/capture_server.py: the wand's identity and settings, its result
 and 64x4 normalized spell, and the raw IMU readings it came from (from 1 s
 before the trigger to the end of the spell). See docs/training_and_deployment.md.
 

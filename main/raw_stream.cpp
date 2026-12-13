@@ -1,4 +1,4 @@
-// Raw IMU stream for tuning the spell detector (see raw_stream.h).
+// Raw IMU stream to the data-collection server (see raw_stream.h).
 #include "raw_stream.h"
 
 #include "sdkconfig.h"
@@ -13,15 +13,10 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/stream_buffer.h"
 #include "freertos/task.h"
-#include "lwip/sockets.h"
 
 #include "collector_link.h"
 #include "esp_heap_caps.h"
 #include "freertos/idf_additions.h"
-#include "gesture_task.h"
-#include "wand_settings.h"
-#include "wifi_capture_task.h"
-#include "wifi_mgr.h"
 
 static const char *TAG = "raw_stream";
 
@@ -46,20 +41,6 @@ static StreamBufferHandle_t s_buf;
 static volatile int64_t s_until_us; // Stream until this esp_timer time; 0 = off
 static volatile bool s_task_running;
 static volatile uint32_t s_dropped;
-
-static bool send_all(int sock, const void *data, size_t len)
-{
-    const char *p = (const char *)data;
-    while (len)
-    {
-        const int n = send(sock, p, len, 0);
-        if (n <= 0)
-            return false;
-        p += n;
-        len -= (size_t)n;
-    }
-    return true;
-}
 
 // To the data-collection server (collector_link.h): batches of records as
 // binary messages until the lease runs out. While the link is down, readings
@@ -107,44 +88,10 @@ static void stream_task(void *arg)
 {
     (void)arg;
     if (collector_link_enabled())
-    {
         stream_to_collector();
-        s_task_running = false;
-        vTaskDelete(NULL);
-        return;
-    }
-    const wand_settings_t *ws = wand_settings_get();
-    const uint16_t port = (uint16_t)ws->cap_port;
-    int sock = wifi_mgr_is_connected() ? capture_connect(ws->cap_host, port) : -1;
-    if (sock < 0)
-    {
-        ESP_LOGW(TAG, "Can't reach %s:%u; not streaming", ws->cap_host, (unsigned)port);
-        s_until_us = 0;
-    }
     else
-    {
-        static char header[1024];
-        int off = snprintf(header, sizeof(header), "{\"format\":1,\"record_size\":%d,\"settings\":{",
-                           RAW_STREAM_RECORD_SIZE);
-        off += (int)gesture_capture_settings_json(header + off, sizeof(header) - off - 4);
-        off += snprintf(header + off, sizeof(header) - off, "}}\n");
-        bool ok = send_all(sock, header, (size_t)off);
-        xStreamBufferReset(s_buf);
-        s_dropped = 0;
-        ESP_LOGI(TAG, "Streaming raw IMU readings to %s:%u", ws->cap_host, (unsigned)port);
-
-        static uint8_t chunk[RAW_STREAM_RECORD_SIZE * 25];
-        while (ok && s_until_us && esp_timer_get_time() < s_until_us)
-        {
-            const size_t n = xStreamBufferReceive(s_buf, chunk, sizeof(chunk), pdMS_TO_TICKS(100));
-            if (n)
-                ok = send_all(sock, chunk, n);
-        }
-        ESP_LOGI(TAG, "Stream ended (%s, %lu readings dropped)", ok ? "time up or stopped" : "connection lost",
-                 (unsigned long)s_dropped);
-        s_until_us = 0;
-        close(sock);
-    }
+        ESP_LOGW(TAG, "No data-collection server set; not streaming");
+    s_until_us = 0;
     s_task_running = false;
     vTaskDelete(NULL);
 }

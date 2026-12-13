@@ -32,7 +32,7 @@ extern "C" {
 #define TRIM_ENERGY_THRESH      (0.50f)
 
 // Minimum 2D angular travel (radians) required for a valid spell (~20 deg).
-// Filters out casual bumps while accepting crisp Lumos / Nox / Expelliarmus flicks.
+// Filters out casual bumps and twitches; every spell travels much further.
 #define MIN_GESTURE_ARC_RAD     (0.35f)
 
 // Soft RMS scale floor (radians) to prevent tiny jitters from scaling up to +/-1.0

@@ -36,6 +36,8 @@ typedef enum
     BP_FIRST_REPORT,   // first game rotation vector delivered to gesture_task
     BP_QUAT_VALID,     // first valid quaternion
     BP_ARMABLE,        // every arming condition met except being held (settle time included)
+    BP_OFF_TABLE,      // the BNO085 first classed the wand as not on the table (in hand)
+    BP_AIMED,          // first reading off the table and pointing forward (ready pitch band)
     BP_ARMED,          // Settled -> IDLE (armed): needs the wand in hand
     BP_WIFI_UP,        // Wi-Fi has an IP address
     BP_MQTT_UP,        // MQTT connected
@@ -63,8 +65,13 @@ bool boot_profile_quiet(void);
 // "power_on", "restart", "usb_reset" or "reset". Valid after boot_profile_early().
 const char *boot_profile_cause(void);
 
-// Once per boot, when the record is complete (armable and MQTT up) or 20 s after
-// app start, writes the JSON record into buf and returns true.
+// A battery check (battery_guard) goes back to the same deep sleep: keeps the
+// time the sleep began, so the next wake's slept_s covers the whole sleep.
+void boot_profile_sleep_again(void);
+
+// Once per boot, when the record is complete (armable and MQTT up, and on a
+// motion wake also armed) or 20 s after app start, writes the JSON record into
+// buf and returns true.
 bool boot_profile_take_report(char *buf, size_t len);
 
 #ifdef __cplusplus

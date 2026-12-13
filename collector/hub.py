@@ -33,7 +33,7 @@ LIVE_INTERVAL_S = 0.1  # Live wand updates to browsers, at most this often
 GAP_US = 15_000  # A step between readings longer than this counts readings as lost
 
 # Events a browser may log (docs/data_collection.md §9). The server logs the rest itself.
-BROWSER_EVENTS = {"step", "prompt", "judgement", "reward", "menu", "pc_detection", "answer", "note"}
+BROWSER_EVENTS = {"step", "prompt", "judgement", "judgement_undo", "reward", "menu", "pc_detection", "answer", "note"}
 
 
 class WandConn:
@@ -76,7 +76,9 @@ class LiveSession:
         self.device_id = device_id
         self.browsers: set[web.WebSocketResponse] = set()
         self.orphaned_at: float | None = None
-        self.health = {"records": 0, "lost_readings": 0, "dropped_by_wand": 0, "captures": 0, "wand_disconnects": 0}
+        self.health = {"records": 0, "lost_readings": 0, "dropped_by_wand": 0, "captures": 0, "wand_disconnects": 0,
+                       "to_review": 0}  # Judgements to check by hand before training (docs/data_collection.md §4.3)
+        self.last_judgement_review = False  # What an undo takes back
         self.last_t_us: int | None = None  # Last reading saved, across wand reconnects
         self.task = asyncio.create_task(self._lease_loop())
 
@@ -375,6 +377,12 @@ class Hub:
                 raise ValueError("Unknown event")
             fields = {k: v for k, v in ev.items() if k not in ("type", "t")}
             current.session.event(ev["type"], bt=msg.get("bt"), **fields)
+            if ev["type"] == "judgement":
+                current.last_judgement_review = bool(fields.get("review"))
+                current.health["to_review"] += current.last_judgement_review
+            elif ev["type"] == "judgement_undo":
+                current.health["to_review"] -= current.last_judgement_review
+                current.last_judgement_review = False
             return current
         if op == "end":
             if current:

@@ -4,9 +4,8 @@
 #include "battery_state.h"
 #include "boot_profile.h"
 #include "power_log.h"
-#include "raw_stream.h"
 #include "led_status.h"
-#include "haptic.h"
+#include "spell_feedback.h"
 #include "queues.h"
 #include "data_types.h"
 #include "gesture_task.h"
@@ -207,15 +206,24 @@ static void build_discovery(const char *id, discovery_sink_t sink, void *ctx)
     snprintf(base, sizeof(base), "wand/%s", id);
 
     // Spell event entity: an HA "event" fires automations even when the same spell repeats.
+    // Its event types are every spell the firmware knows (data_types.h).
+    char event_types[256];
+    size_t et = 0;
+    for (int g = GESTURE_NONE + 1; g < GESTURE_COUNT; g++)
+    {
+        const int n = snprintf(event_types + et, sizeof(event_types) - et, "%s\"%s\"",
+                               et ? "," : "", gesture_type_to_string((GestureType)g));
+        if (n < 0 || (size_t)n >= sizeof(event_types) - et)
+            break; // Can't happen with the current spell names; never overflow if it ever does
+        et += (size_t)n;
+    }
     snprintf(topic, sizeof(topic), "homeassistant/event/%s/spell/config", id);
     snprintf(payload, sizeof(payload),
              "{\"name\":\"Spell\",\"state_topic\":\"%s/spell\","
              "\"json_attributes_topic\":\"%s/spell\","
-             "\"event_types\":[\"lumos\",\"nox\",\"avada_kedavra\",\"arresto_momentum\","
-             "\"aparecium\",\"expecto_patronum\",\"wingardium_leviosa\","
-             "\"expelliarmus\",\"riddikulus\",\"morsmorde\"],"
+             "\"event_types\":[%s],"
              "\"unique_id\":\"%s_spell\",\"icon\":\"mdi:auto-fix\",%s}",
-             base, base, id, s_device_block);
+             base, base, event_types, id, s_device_block);
     sink(topic, payload, ctx);
 
     // Battery percentage has its own retained topic (the main battery entity).
@@ -478,7 +486,7 @@ static int ha_send_gesture(const GestureEvent *ev)
     {
         ESP_LOGW(TAG, "MQTT offline; unable to dispatch spell '%s'",
                  gesture_type_to_string(ev->gesture));
-        led_status_flash(WAND_LED_ERROR, 450);
+        spell_feedback_unreachable();
         return -1;
     }
 
@@ -508,14 +516,12 @@ static int ha_send_gesture(const GestureEvent *ev)
             s_last_qos1_msg_id = msg_id;
         ESP_LOGI(TAG, "Dispatched HA spell event: %s (conf=%.2f, margin=%.2f)",
                  spell_name, ev->confidence, ev->margin);
-        led_status_flash(WAND_LED_SUCCESS, 500);
-        haptic_pulse(0); // CONFIG_WAND_HAPTIC_PULSE_MS
-        wand_stats_spell_cast();
+        wand_stats_spell_cast(); // The spell's effect already played (inference_task)
     }
     else
     {
         ESP_LOGW(TAG, "Failed to publish spell event '%s'", spell_name);
-        led_status_flash(WAND_LED_ERROR, 450);
+        spell_feedback_unreachable();
     }
     return msg_id;
 }
@@ -564,25 +570,6 @@ static void handle_command(const esp_mqtt_event_handle_t event)
         else
         {
             ESP_LOGW(TAG, "Bad sleep_test command '%s'", arg);
-        }
-    }
-#endif
-#if CONFIG_WAND_RAW_STREAM
-    else if (event->data_len > 10 && event->data_len < 24 && strncmp(event->data, "raw_stream", 10) == 0)
-    {
-        // "raw_stream <seconds>" (raw_stream.h; 0 stops); not shown in Home Assistant.
-        char arg[24];
-        memcpy(arg, event->data, event->data_len);
-        arg[event->data_len] = '\0';
-        unsigned secs = 0;
-        if (sscanf(arg + 10, "%u", &secs) == 1 && secs <= 3600)
-        {
-            ESP_LOGI(TAG, "Raw IMU stream: %u s", secs);
-            raw_stream_request(secs);
-        }
-        else
-        {
-            ESP_LOGW(TAG, "Bad raw_stream command '%s'", arg);
         }
     }
 #endif

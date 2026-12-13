@@ -33,7 +33,7 @@ static bool s_reported;
 
 static const char *const MARK_KEYS[BP_COUNT] = {
     "app_main", "imu_init", "imu_up", "reports_on", "first_report",
-    "quat_valid", "armable", "armed", "wifi_up", "mqtt_up",
+    "quat_valid", "armable", "off_table", "aimed", "armed", "wifi_up", "mqtt_up",
 };
 
 void boot_profile_early(void)
@@ -74,6 +74,14 @@ void boot_profile_before_sleep(uint32_t test_timer_s, bool quiet)
     s_rtc_test_timer_s = test_timer_s;
     s_rtc_quiet = quiet ? 1 : 0;
     s_rtc_magic = BP_MAGIC;
+}
+
+void boot_profile_sleep_again(void)
+{
+    // boot_profile_early() cleared the magic; s_rtc_sleep_at_us still holds
+    // when the sleep began. A battery check is never a sleep test.
+    if (s_slept_us >= 0)
+        s_rtc_magic = BP_MAGIC;
 }
 
 bool boot_profile_is_test_wake(void)
@@ -118,7 +126,10 @@ bool boot_profile_take_report(char *buf, size_t len)
 {
     if (s_reported || !buf || len < 64)
         return false;
-    const bool complete = s_marks[BP_ARMABLE] && s_marks[BP_MQTT_UP];
+    // A pickup can arm well after MQTT is up: wait for it, or the record of a
+    // slow pickup would have no "armed" time.
+    const bool motion_wake = !s_test_wake && s_cause == ESP_SLEEP_WAKEUP_EXT0;
+    const bool complete = s_marks[BP_ARMABLE] && s_marks[BP_MQTT_UP] && (s_marks[BP_ARMED] || !motion_wake);
     if (!complete && esp_timer_get_time() < REPORT_TIMEOUT_US)
         return false;
     s_reported = true;

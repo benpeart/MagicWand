@@ -10,7 +10,9 @@ Features:
     computes their features from the raw IMU readings with the PC build of the
     wand's own normalizer (training/wand_capture.py; build it with
     test/run_host_tests.ps1), so a normalizer change needs no new captures
-  - Maps labels to exact GestureType enum indices in main/data_types.h (0 = negative/none)
+  - Maps labels to the model's classes from collector/static/spells.json
+    (training/spells.py), which match GestureType in main/data_types.h:
+    0 = negative (not a spell); retired spells train as negative
   - Splits by subject (zero cadence leakage across subjects; stratified fallback if 1 subject)
   - Applies physics-valid 2D augmentations (rotation +/-15 deg, aspect stretch 0.8-1.25x,
     endpoint trim jitter, light sensor noise) — NEVER mirrors X or Z!
@@ -28,24 +30,10 @@ import tensorflow as tf
 from tensorflow.keras import layers, models
 
 import wand_capture  # Same folder: capture files and the wand's normalizer
+from spells import CLASS_ORDER, class_index  # Same folder: the spell list
 
 SAMPLES_PER_GESTURE = 64
 CHANNELS = 4
-
-# Must match GestureType enum ordering in main/data_types.h!
-CLASS_ORDER = [
-    "negative",           # 0: GESTURE_NONE (non-spell / pickup / walking / fidgeting)
-    "lumos",              # 1: GESTURE_LUMOS
-    "nox",                # 2: GESTURE_NOX
-    "avada_kedavra",      # 3: GESTURE_AVADA_KEDAVRA
-    "arresto_momentum",   # 4: GESTURE_ARRESTO_MOMENTUM
-    "aparecium",          # 5: GESTURE_APARECIUM
-    "expecto_patronum",   # 6: GESTURE_EXPECTO_PATRONUM
-    "wingardium_leviosa", # 7: GESTURE_WINGARDIUM_LEVIOSA
-    "expelliarmus",       # 8: GESTURE_EXPELLIARMUS
-    "riddikulus",         # 9: GESTURE_RIDDIKULUS (optional)
-    "morsmorde",          # 10: GESTURE_MORSMORDE (optional)
-]
 
 LABEL_ALIASES = {
     "none": "negative",
@@ -89,10 +77,11 @@ def load_dataset(raw_dir: Path, wand_features: bool = False) -> Tuple[np.ndarray
                 continue
             raw_label = gesture_dir.name.replace("gesture_", "", 1).lower()
             label = LABEL_ALIASES.get(raw_label, raw_label)
-            if label not in CLASS_ORDER:
-                print(f"SKIP unknown label folder: {gesture_dir} ('{label}' not in CLASS_ORDER)")
+            try:
+                cls_idx = class_index(label)
+            except KeyError:
+                print(f"SKIP unknown label folder: {gesture_dir} ('{label}' is not in spells.json)")
                 continue
-            cls_idx = CLASS_ORDER.index(label)
             for rec in sorted(gesture_dir.glob("rec*.json")):
                 try:
                     sample = load_capture_sample(rec, wand_features)

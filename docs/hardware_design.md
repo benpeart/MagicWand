@@ -1,9 +1,11 @@
-# Magic Wand — Hardware, Wiring, LED & Power Management Design Guide
+# Magic Wand — Hardware, Wiring, Feedback & Power Management Design Guide
 
 This document is the hardware source of truth for two builds:
 
 * **Prototype (hand-wired):** Unexpected Maker OMGS3 + Adafruit BNO085 breakout, with an optional haptic motor. No external LEDs; LED feedback comes from the OMGS3's onboard RGB LED (Section 2.3). Sections 2–3 and 5.
-* **Custom wand PCB (final):** OMGS3 module soldered to a carrier board with a BNO086 (or BNO085), a TI LP5813 LED driver for up to four RGB LEDs on a shaft flex strip, USB-C and a haptic driver. **Section 4 is the complete schematic and netlist.** [pcb_design_prompt.md](pcb_design_prompt.md) is the prompt for laying it out.
+* **Custom wand PCB (final):** OMGS3 module soldered to a carrier board with a BNO086 (or BNO085), a TI LP5813 LED driver for up to four RGB LEDs on a shaft flex strip, USB-C, a TI DRV2605L haptic driver with an LRA, and an optional speaker (MAX98357A amplifier and a phone-style microspeaker). **Section 4 is the complete schematic and netlist.** [pcb_design_prompt.md](pcb_design_prompt.md) is the prompt for laying it out.
+
+What the wand shows and plays after a cast, and why the haptic and speaker parts were chosen, is in **Section 6**.
 
 Firmware hardware options live in `idf.py menuconfig` → **Magic Wand Hardware** ([main/Kconfig.projbuild](../main/Kconfig.projbuild)); defaults are in [sdkconfig.defaults](../sdkconfig.defaults).
 
@@ -16,7 +18,8 @@ Firmware hardware options live in `idf.py menuconfig` → **Magic Wand Hardware*
 | **MCU** | Unexpected Maker OMGS3 (`ESP32-S3-PICO-1-N8R2`): 25 × 10 mm castellated module with 8 MB flash, 2 MB PSRAM, MAX17048 fuel gauge (`IO8`/`IO9`, `0x36`), LP4055A charger (≈ 330 mA), NCP167 low-Iq 3.3 V LDO, onboard WS2812B powered from `IO34` | Same module, soldered to the carrier board |
 | **IMU** | Adafruit BNO085 breakout, SPI at 3 MHz | BNO086 (or BNO085) LGA-28 directly on the PCB, SPI at 3 MHz |
 | **Status LEDs** | None wired. The OMGS3's onboard WS2812B (`IO34` power, `IO35` data), powered only while lit (Section 2.3) | TI **LP5813** boost + 4×3 time-multiplexed driver on the OMGS3 I2C bus, `EN` on `IO1`; 1–4 common-anode RGB LEDs on 4 shared traces, no MOSFETs or resistors |
-| **Haptic (optional)** | 3 V coin motor, N-MOSFET on `IO7` | Same, on the PCB |
+| **Haptic** | 3 V coin ERM motor on an N-MOSFET, PWM on `IO7` (optional) | TI **DRV2605L** haptic driver on the I2C bus with an LRA; `IO7` enables it (and the speaker amplifier) |
+| **Speaker (optional)** | None | **MAX98357A** I2S class-D amplifier + phone-style microspeaker; I2S on `IO2`/`IO43`/`IO44` |
 | **USB** | OMGUSB / "POGO YO" adapter or a USB-C breakout on the `5V`/`D-`/`D+`/`GND` pads | USB-C receptacle on the PCB with CC resistors and ESD protection |
 | **Battery** | 1S LiPo, 350–600 mAh (≥ 330 mAh so the 330 mA charge current stays ≤ 1C), with its own protection circuit | Same, via JST-PH or solder pads and a removable 0 Ω current-measurement link |
 | **Firmware LED backend** | `CONFIG_WAND_LED_BACKEND_OMGS3_ONBOARD` (or `NONE`) | `CONFIG_WAND_LED_BACKEND_LP5813` (default) |
@@ -33,12 +36,12 @@ Firmware hardware options live in `idf.py menuconfig` → **Magic Wand Hardware*
 | `IO13` | Right edge | BNO085 `RST` | BNO pin 11 `NRST` | Held HIGH in deep sleep |
 | `IO14` | Right edge | BNO085 `INT` | BNO pin 14 `H_INTN` | EXT0 deep-sleep wake (active LOW) |
 | `IO1` | Left edge | Spare | **LP5813 `EN`** (100 kΩ pull-down) | Held LOW in deep sleep (custom PCB) |
-| `IO2` | Left edge | Spare | Spare (test pad) | |
+| `IO2` | Left edge | Spare | `I2S_DIN` to the speaker amplifier (or a test pad if no speaker) | |
 | `IO11` | Right edge | Spare | BNO pin 4 `BOOTN` via solder jumper SJ1 (default **open**) | Optional BNO firmware update |
-| `IO7` | Right edge (bottom) | Haptic MOSFET gate | Haptic MOSFET gate | Held LOW in deep sleep |
-| `IO8` / `IO9` | Right edge | — (fuel gauge only) | I2C `SDA` / `SCL` to LP5813 (shared with onboard MAX17048) | OMGS3 has 10 kΩ pull-ups onboard |
+| `IO7` | Right edge (bottom) | Haptic MOSFET gate (PWM) | `FB_EN`: DRV2605L `EN` and MAX98357A `SD_MODE` (100 kΩ pull-down) | Held LOW in deep sleep: both chips shut down |
+| `IO8` / `IO9` | Right edge | — (fuel gauge only) | I2C `SDA` / `SCL` to LP5813 and DRV2605L (shared with onboard MAX17048) | OMGS3 has 10 kΩ pull-ups onboard |
 | `IO3` | Left edge | Spare (strapping pin) | Spare (strapping pin), no connection | Avoid |
-| `IO43` / `IO44` | Left edge (bottom) | UART0 `TX` / `RX` (unused; the console is native USB) | Test pads | Free for debugging if the console is moved back to UART |
+| `IO43` / `IO44` | Left edge (bottom) | UART0 `TX` / `RX` (unused; the console is native USB) | `I2S_BCLK` / `I2S_LRCLK` to the speaker amplifier (test pads if no speaker) | The console is native USB, so UART0 isn't needed |
 | `IO0` | End-pad row | — | BOOT test pad / optional button | Strapping pin |
 | `RESET` | End-pad row | — | RESET test pad / optional button | |
 | `3V3 EN` | Left edge (top) | No connection | No connection | Pulled up onboard (100 kΩ to the battery side), so the 3.3 V regulator stays on. The wand can be laid down anywhere; it turns itself off with wake-on-motion deep sleep (Section 7) |
@@ -148,7 +151,7 @@ Haptic motor:
                  GND
 ```
 
-Firmware: `CONFIG_WAND_HAPTIC_GPIO` = 7 (default); `-1` if no motor is fitted.
+Firmware: `CONFIG_WAND_HAPTIC_GPIO` = 7 (default); `-1` if no motor is fitted. The gate is driven with 20 kHz PWM, so each pattern step can be strong or soft ([main/haptic.h](../main/haptic.h)); Section 6.3 explains what this circuit can and can't do.
 
 ---
 
@@ -172,7 +175,7 @@ idf.py -p COM5 monitor
 
 1. The **green `on` LED** on the BNO085 lights. *(Last time you need it: Mod M1 removes it.)*
 2. After `gesture_task: Initializing BNO08x IMU...`, the log prints `gesture_task started on Core 1` (no `sh2_getProdIds() call failed`).
-3. Within 1–2 s: `BNO08x quaternion valid (accuracy=...)`, then `Settled -> IDLE (armed)` after holding still for 250 ms.
+3. Within 1–2 s: `BNO08x quaternion valid (accuracy=...)`, then `Settled -> IDLE (armed)` after holding still for 180 ms.
 
 ---
 
@@ -190,8 +193,9 @@ idf.py -p COM5 monitor
                        ├───────►│ VBAT          │                                   │
                        │        │ IO8/IO9 I2C ──┼──────────┐                        │
                        │        │ IO1 ──────────┼── EN ──┐ │                        │
-                       │        │ IO7 ──────────┼─ Q1 ─ haptic motor M1 ◄───────────┤
-                       │        └───────────────┘        │ │                        │
+                       │        │ IO7 FB_EN ────┼──┬─────┼─┼── U6 DRV2605L ─ LRA M1 ◄┤
+                       │        │ IO2/43/44 I2S ┼──┼─────┼─┼── U7 MAX98357A ─ LS1 ◄─┤ (optional)
+                       │        └───────────────┘  └ SD_MODE ┘ (U6 also on I2C)     │
                        │                          ┌──────┴─┴────────┐               │
                        └─────────────────────────►│ U3 LP5813 + L1  │ OUT0..3 ──► J3 shaft flex
                                                   │ boost + 4×3 TCM │             (D1–D4 RGB LEDs)
@@ -202,7 +206,7 @@ idf.py -p COM5 monitor
 
 | Net | Source | Loads | Notes |
 | :--- | :--- | :--- | :--- |
-| `VBAT` | LiPo via J2 → R1 (0 Ω, lift to measure current) | U1 `VBAT` pad, U3 `VIN`, motor M1 (+) | 3.0–4.2 V |
+| `VBAT` | LiPo via J2 → R1 (0 Ω, lift to measure current) | U1 `VBAT` pad, U3 `VIN`, U6 `VDD`, U7 `VDD` | 3.0–4.2 V |
 | `VBUS` | J1 USB-C VBUS → U5 | U1 `5V` pad (feeds the OMGS3 charger + power path) | 5 V only when USB is connected |
 | `3V3` | U1 `3V3` pad (OMGS3 NCP167 LDO, 700 mA) | U2 `VDD` + `VDDIO`, all 3.3 V pull-ups | Always on (`3V3 EN` is left unconnected) |
 | `VLED` | U3 `VOUT` (boost, 4.5 V default) | Shaft LED anodes via U3's internal scan switches only | Do not load with anything else |
@@ -226,19 +230,19 @@ Use Unexpected Maker's official OMGS3 footprint and 3D model; don't guess the pa
 | `IO5` (left) | `IMU_MISO` | U2 pin 20 |
 | `IO4` (left) | `IMU_SCK` | U2 pin 19 |
 | `IO3` (left) | — | No connection (strapping pin) |
-| `IO2` (left) | `SPARE_IO2` | TP_IO2 |
+| `IO2` (left) | `I2S_DIN` | U7 `DIN`; TP_IO2 |
 | `IO1` (left) | `LED_EN` | U3 pin 11 `EN`; R10 100 kΩ to `GND` |
-| `IO44` / RX (left) | `UART_RX` | TP_RX |
-| `IO43` / TX (left) | `UART_TX` | TP_TX |
+| `IO44` (left) | `I2S_LRCLK` | U7 `LRCLK`; TP_IO44 |
+| `IO43` (left) | `I2S_BCLK` | U7 `BCLK`; TP_IO43 |
 | `VBAT` (right) | `VBAT` | Battery net |
 | `IO14` (right) | `IMU_INT` | U2 pin 14; R5 10 kΩ to `3V3` |
 | `IO13` (right) | `IMU_RST` | U2 pin 11; R4 10 kΩ to `3V3` |
 | `IO12` (right) | `IMU_WAKE` | U2 pin 6; R3 10 kΩ to `3V3` |
 | `IO11` (right) | `IMU_BOOTN_IO` | SJ1 (default open) → U2 pin 4 |
 | `IO10` (right) | `IMU_CS` | U2 pin 18; R6 10 kΩ to `3V3` |
-| `IO9` (right) | `I2C_SCL` | U3 pin 5 (OMGS3 has an onboard 10 kΩ pull-up) |
-| `IO8` (right) | `I2C_SDA` | U3 pin 6 (OMGS3 has an onboard 10 kΩ pull-up) |
-| `IO7` (right) | `HAPTIC_G` | R12 100 Ω → Q1 gate; R13 100 kΩ gate → `GND` |
+| `IO9` (right) | `I2C_SCL` | U3 pin 5, U6 `SCL` (OMGS3 has an onboard 10 kΩ pull-up) |
+| `IO8` (right) | `I2C_SDA` | U3 pin 6, U6 `SDA` (OMGS3 has an onboard 10 kΩ pull-up) |
+| `IO7` (right) | `FB_EN` | U6 `EN`; R12 → U7 `SD_MODE`; R13 100 kΩ to `GND` |
 | Bottom thermal pad | `GND` | Ground pour |
 
 ### 4.4 U2 — BNO086 (or BNO085) IMU, LGA-28 (CEVA datasheet 1000-3927 §1.2)
@@ -325,18 +329,33 @@ The LP5813's four OUT pins are each a high-side scan switch *and* a constant-cur
 | **Supply** | LP5813 boost | WS2812B specifies 3.5–5.3 V; a 3.3 V data line is marginal at 4.2 V |
 | **Conductors to the shaft LEDs** | 4 for 1–4 RGB LEDs | 3 |
 
-### 4.7 Haptic Motor Driver
+### 4.7 U6 — TI DRV2605L Haptic Driver + LRA (TI datasheet SLOS854)
+
+Why this part, and not the prototype's MOSFET, is in Section 6.3. Wire it as the datasheet's typical LRA application; take pin numbers from the datasheet for the package chosen.
 
 | Ref | Part | Connection |
 | :--- | :--- | :--- |
-| Q1 | AO3400A N-MOSFET (SOT-23) | G ← R12 ← `IO7`; S → `GND`; D → `MOTOR−` |
-| R12 | 100 Ω | `IO7` → Q1 gate |
-| R13 | 100 kΩ | Q1 gate → `GND` (motor off during boot/sleep/unpowered) |
-| D5 | 1N4148WS or BAT54 (SOD-323) | Anode `MOTOR−`, cathode `VBAT` (flyback) |
-| C11 | 100 nF (optional) | Across the motor pads (noise) |
-| M1 | 3 V coin vibration motor | Pads `MOTOR+` (= `VBAT`) and `MOTOR−` |
+| U6 | TI DRV2605L (VSSOP-10 `DGS`, or the smaller DSBGA) | `VDD` ← `VBAT` with its datasheet decoupling; `SCL`/`SDA` → `I2C_SCL`/`I2C_SDA` (7-bit address `0x5A`; no clash with the MAX17048 `0x36` or the LP5813 `0x50`–`0x53`); `EN` ← `FB_EN` (`IO7`); `IN/TRIG` → `GND` (unused: patterns are written over I2C); `REG` → its datasheet capacitor; `OUT+`/`OUT−` → M1 |
+| M1 | LRA (linear resonant actuator), coin or bar type | `OUT+`/`OUT−`. Choose one with a resonance the DRV2605L's auto-resonance covers and a rated voltage inside its range; enter both in the calibration (Section 4.12) |
+| R13 | 100 kΩ | `FB_EN` → `GND`: U6 and U7 stay shut down during boot, reset and deep sleep |
 
-### 4.8 USB-C, Battery, Buttons & Test Points
+* **No flyback diode, no MOSFET:** the DRV2605L drives the LRA with its own H-bridge and senses the back-EMF on the same pins.
+* **Mount the LRA firmly** to the shell, not to the PCB near the IMU. Its vibration still reaches the IMU; the firmware ignores motion while a spell's effect plays (Section 6.1).
+* **Until an LRA is chosen,** an early board can have a coin ERM on `OUT+`/`OUT−`: the DRV2605L drives ERMs too (its ERM mode and effect libraries).
+
+### 4.8 U7 — Speaker Amplifier and Speaker (optional)
+
+| Ref | Part | Connection |
+| :--- | :--- | :--- |
+| U7 | Analog Devices (Maxim) **MAX98357A**: I2S in, class-D out, no MCLK needed; 2.5–5.5 V; up to 3.2 W into 4 Ω at 5 V | `VDD` ← `VBAT` with its datasheet decoupling; `BCLK` ← `IO43`; `LRCLK` ← `IO44`; `DIN` ← `IO2`; `SD_MODE` ← `FB_EN` through R12 (value from the datasheet's table for a mono "(left + right) / 2" mix at a 3.3 V logic HIGH); `GAIN` per the datasheet (start at the lowest gain: the speaker is small and the wand is held near the ear); `OUT+`/`OUT−` → LS1. WLP 1.345 × 1.435 mm or TQFN 3 × 3 mm |
+| LS1 | Phone-style microspeaker, ≈ 11 × 15 × 3 mm rectangular (e.g. Bestar BMS1511F class) or 8–15 mm round, 8 Ω, ≈ 0.5–1 W | `OUT+`/`OUT−` (no capacitor: the class-D outputs are bridged) |
+| R12 | Per the MAX98357A `SD_MODE` table | `FB_EN` → U7 `SD_MODE` |
+
+* **Acoustics:** like a phone, the speaker needs a **sound port** (holes or a slot at the pommel, facing the user) and a **sealed back volume** behind it; the handle bore can be that volume. In ≈ 1 cc a microspeaker this size resonates around 800 Hz: chimes, sparkles and whooshes work, deep bass doesn't.
+* **Leave the speaker parts unfitted** until the firmware has a sound backend; the footprint costs nothing. `FB_EN` LOW keeps U7 in shutdown.
+* **Magnets and the IMU:** the speaker's magnet would upset a compass, but the wand's orientation (game rotation vector) doesn't use the magnetometer. Keep LS1 a few centimetres from U2 anyway; its vibration, like the LRA's, is covered by the pause during effects.
+
+### 4.9 USB-C, Battery, Buttons & Test Points
 
 | Ref | Part | Connection |
 | :--- | :--- | :--- |
@@ -346,9 +365,9 @@ The LP5813's four OUT pins are each a high-side scan switch *and* a constant-cur
 | J2 | JST-PH 2-pin SMD (or 2 solder pads) | Pin 1 `BAT+` → R1 → `VBAT`; pin 2 → `GND`. Check your battery's lead polarity, as it isn't standardized |
 | R1 | 0 Ω 0805 (or 2-pin 2.54 mm jumper footprint) | `BAT+` → `VBAT`; lift to insert a meter (Mod M0) |
 | SW1, SW2 (optional) | Tiny tactile switches | SW1 `IO0` → `GND` (BOOT), SW2 `RESET` → `GND` |
-| TP1–TP10 | Test pads | `3V3`, `VBAT`, `GND`, `VBUS`, `UART_TX`, `UART_RX`, `ESP_BOOT`, `ESP_RST`, `IMU_INT`, `SPARE_IO2` |
+| TP1–TP10 | Test pads | `3V3`, `VBAT`, `GND`, `VBUS`, `IO43`, `IO44`, `ESP_BOOT`, `ESP_RST`, `IMU_INT`, `IO2` |
 
-### 4.9 Bill of Materials
+### 4.10 Bill of Materials
 
 | Ref | Qty | Value / part | Package | Notes |
 | :--- | :---: | :--- | :--- | :--- |
@@ -356,49 +375,52 @@ The LP5813's four OUT pins are each a high-side scan switch *and* a constant-cur
 | U2 | 1 | CEVA BNO086 (or BNO085) | LGA-28, 5.2 × 3.8 mm | BNO086 halves wake-on-motion current; verify driver first |
 | U3 | 1 | TI LP5813ADRRR | WSON-12, 3 × 3 mm | Or `LP5813AYBHR` DSBGA-12 |
 | U5 | 1 | ST USBLC6-2SC6 | SOT-23-6 | |
-| Q1 | 1 | AO3400A | SOT-23 | |
+| U6 | 1 | TI DRV2605L | VSSOP-10 or DSBGA | Haptic driver; decoupling per datasheet |
+| U7 | 0–1 | Analog Devices MAX98357A | WLP or TQFN 3 × 3 mm | Optional speaker amplifier; decoupling per datasheet |
 | D1–D4 | 1–4 | Common-anode RGB LED, e.g. Kingbright APTF1616SEEZGKQBKC | 1.6 × 1.6 mm | On the flex strip; verify common anode |
-| D5 | 1 | 1N4148WS / BAT54 | SOD-323 | Motor flyback |
 | Y1 | 1 | 32.768 kHz, 12.5 pF, ±20 ppm | 3.2 × 1.5 mm | e.g. Abracon ABS07 |
 | L1 | 1 | 1 µH, Isat ≥ 1.8 A | 2016 / 2520 | e.g. Murata DFE201610E-1R0M |
-| C1, C2, C3, C11 | 4 | 100 nF X7R 10 V | 0402 | |
+| C1, C2, C3 | 3 | 100 nF X7R 10 V | 0402 | |
 | C4 | 1 | 1 µF X5R 10 V | 0402 | |
 | C5, C6 | 2 | 18 pF C0G (match Y1) | 0402 | |
 | C7 | 1 | 10 µF X5R 10 V | 0603 | LP5813 VIN |
 | C8 | 1 | 22 µF X5R 10 V | 0805 | LP5813 VOUT (0805 for DC-bias derating) |
 | R1 | 1 | 0 Ω | 0805 | Current-measurement link |
 | R3–R9 | 7 | 10 kΩ 1 % | 0402 | BNO pull-ups |
-| R10, R13 | 2 | 100 kΩ | 0402 | LP5813 EN and Q1 gate pull-downs |
-| R12 | 1 | 100 Ω | 0402 | Q1 gate |
+| R10, R13 | 2 | 100 kΩ | 0402 | LP5813 `EN` and `FB_EN` pull-downs |
+| R12 | 0–1 | Per MAX98357A `SD_MODE` table | 0402 | Only with U7 |
 | R14, R15 | 2 | 5.1 kΩ 1 % | 0402 | USB-C CC |
 | SJ1 | 1 | Solder jumper (open) | — | `IO11` ↔ BNO `BOOTN` |
 | J1 | 1 | USB-C 16-pin receptacle | SMD | |
 | J2 | 1 | JST-PH 2-pin or pads | SMD | |
 | J3 | 1 | 4 pads or 4-pin 0.5 mm FPC | — | Shaft flex |
 | SW1, SW2 | 0–2 | Tactile switch | SMD | Optional |
-| M1 | 0–1 | 3 V coin vibration motor | — | Optional |
+| M1 | 1 | LRA, coin or bar | — | Resonance and rated voltage go into the DRV2605L calibration |
+| LS1 | 0–1 | Microspeaker, ≈ 11 × 15 × 3 mm, 8 Ω | — | Optional; needs a sound port and a sealed back volume |
 | Flex | 1 | 2-layer polyimide strip, 4 traces | ≈ 3 mm wide | Carries D1–D4 |
 
-### 4.10 Layout & Mechanical Rules
+### 4.11 Layout & Mechanical Rules
 
-* **Board shape:** long and narrow to fit the handle bore (≈ 12–14 mm wide, set by the 10 mm OMGS3 plus routing). Order along the board from pommel to shaft: **J1 USB-C → J2 battery → U3/L1 LED driver + Q1 haptic → U2 IMU → U1 OMGS3 → antenna end (toward the shaft)**.
+* **Board shape:** long and narrow to fit the handle bore (≈ 12–14 mm wide, set by the 10 mm OMGS3 plus routing). Order along the board from pommel to shaft: **J1 USB-C → LS1/U7 speaker (if fitted) → J2 battery → U3/L1 LED driver + U6 haptic driver → U2 IMU → U1 OMGS3 → antenna end (toward the shaft)**.
 * **Antenna:** no copper, components or ground pour under or within ≈ 10 mm around the OMGS3 antenna end (ideally the antenna overhangs the board end). Run the shaft flex (J3) out along one side, ≥ 5 mm laterally from the antenna.
-* **IMU:** near the mechanical center of a rigid section, away from the board edge, the motor and L1. No vias or traces under the LGA. +X arrow on the silkscreen pointing toward the pommel.
+* **IMU:** near the mechanical center of a rigid section, away from the board edge, the LRA, the speaker and L1. No vias or traces under the LGA. +X arrow on the silkscreen pointing toward the pommel.
 * **LP5813:** short `SW`–L1–`VIN` loop; C7/C8 right at their pins; thermal pad stitched to the ground plane; keep the switching node away from the IMU and crystal (datasheet §9.4).
 * **Crystal:** Y1 and C5/C6 within a few mm of BNO pins 26/27, guarded by ground, no other traces between.
 * **USB:** D+/D− as a short, roughly matched pair; U5 right next to J1.
+* **Haptic and speaker outputs:** short, wide `OUT+`/`OUT−` pairs from U6 and U7 to their pads, away from the IMU and the crystal (class-D and H-bridge switching edges).
 * **Ground:** one solid ground layer (2-layer: bottom pour; 4-layer preferred if the fab cost is acceptable).
 * **Test access:** R1 and TP pads reachable with the board installed if possible.
 
-### 4.11 Bring-Up Checklist
+### 4.12 Bring-Up Checklist
 
 1. Before fitting the battery: VBUS → `5V` pad works (OMGS3 charge LED behavior), `3V3` present, no shorts.
 2. Flash firmware over USB-C (SW1/SW2 or TP_BOOT/TP_RST if auto-download fails).
 3. Log shows `MAX17048 initialized`, `LP5813 ready (addr 0x50, 4 RGB LED(s), VOUT 4500 mV, ...)`, and the BNO08x init lines.
-4. LED colors: check each state (Section 5) on every LED. A wrong color on one LED means a swapped cathode on the flex.
-5. Tune `CONFIG_WAND_LP5813_DC_{RED,GREEN,BLUE}` so `SPELL_OK` white looks white.
-6. Deep-sleep current with a meter in place of R1 (Mod M0): target ≈ 80–90 µA (BNO086).
-7. Wake on motion: lay the wand down anywhere for > 45 s, then pick it up; it wakes to `SETTLING` → `IDLE`.
+4. LED colors: with the status lights on (`CONFIG_WAND_STATUS_LIGHTS`), check each state (Section 6.2) on every LED; then cast a spell and check its effect runs from D4 up to D1 (Section 6.1). A wrong color on one LED means a swapped cathode on the flex.
+5. Tune `CONFIG_WAND_LP5813_DC_{RED,GREEN,BLUE}` so the recording white looks white.
+6. Haptics: run the DRV2605L's auto-calibration with the chosen LRA's rated voltage, overdrive clamp and resonance (datasheet "Auto Calibration"), and keep the results it reports for the firmware's driver.
+7. Deep-sleep current with a meter in place of R1 (Mod M0): target ≈ 80–90 µA (BNO086). `FB_EN` must read LOW.
+8. Wake on motion: lay the wand down anywhere for > 45 s, then pick it up; it wakes to `SETTLING` → `IDLE`.
 
 ---
 
@@ -412,25 +434,91 @@ The LP5813's four OUT pins are each a high-side scan switch *and* a constant-cur
 
 ---
 
-## 6. LED Feedback & Firmware Configuration
+## 6. Feedback: Light, Vibration & Sound
 
-Everyday states use traffic-light colors so they're easy to remember: **yellow = wait, green = ready or it worked, red = it didn't work**, plus white while recording. Success and failure also differ in pattern (one long flash, two quick blinks), so they can be told apart without seeing red and green.
+Like a wand in the films, a cast has one of three outcomes, and in everyday use the wand is otherwise dark ([main/spell_feedback.h](../main/spell_feedback.h); the reasons are in [spell_detection_design.md §9](spell_detection_design.md#9-feedback-what-a-cast-looks-and-feels-like)):
 
-| Wand State | LED Pattern | User Meaning |
+* **Effect:** a recognized spell plays a short animation and vibration of its own. The spell acts on the house (Home Assistant), not on the wand, so the effect is the spell *leaving* the wand: it runs from the hand (D4) up to the tip (D1).
+* **Fizzle:** a deliberate cast the wand couldn't read (the model's best guess is a spell, but not surely enough) gives dim sputtering sparks at the tip and a weak buzz, so the user knows to try again (`WAND_FIZZLE`).
+* **Nothing:** anything that wasn't a cast: moving into position, handling, motions the model calls "not a spell", or captures too short or too small.
+
+While an effect or vibration plays the detector doesn't arm: the motor shakes the IMU, and the user is watching.
+
+### 6.1 Effects and Signals (everyday use)
+
+| What happened | Light | Vibration |
+| :--- | :--- | :--- |
+| **Expecto Patronum** | Silver light gathers up the shaft, swells at the tip, fades (1.8 s) | Rising |
+| **Avada Kedavra** | One hard green flash down the whole shaft, fading from the hand first (0.6 s) | One strong jolt |
+| **Arresto Momentum** | Blue pulses from the tip, further and further apart (1.35 s) | Pulses that slow down and weaken |
+| **Alohomora** | A gold glow climbs to the tip (0.9 s) | Two clicks as the lock opens |
+| **Petrificus Totalus** | Icy light snaps on along the whole shaft, holds rigid, cuts off (0.75 s) | One firm buzz |
+| **Specialis Revelio** | Violet and gold sparkles climb the shaft and settle into a gold tip (1.3 s) | Two light ticks |
+| **Fizzle** | A few dim orange sparks sputter at the tip and die (0.7 s) | Weak sputter |
+| **Couldn't reach the house** (Home Assistant offline or the send failed) | Two slow blue blinks at the tip, after the spell's effect | None |
+| **Battery low** | Blinking yellow while the wand settles after a pickup | — |
+| **Battery empty** | A few red blinks on wake, then dark (Section 7, Tier 3) | — |
+| **Setup: Wi-Fi portal open** | Slow blue breathing | — |
+| **Setup: IMU calibration** | Purple pulse; a green flash and a tick per pose; steady purple = lay it flat | Tick per pose, long buzz at the end |
+
+Effects are drawn for four positions along the shaft. Builds with fewer LEDs fold the lower positions onto their last LED, so a one-LED build (the prototype's onboard LED, or the light-pipe variant) shows each effect at the tip. The effects and their vibration patterns are tables in [main/spell_feedback.cpp](../main/spell_feedback.cpp).
+
+### 6.2 Status Lights (data collection and debugging)
+
+Capture builds (`WAND_CAPTURE_MODE 1`) and builds with `WAND_STATUS_LIGHTS` show the detector's state, in traffic-light colors: **yellow = wait, green = ready or it worked, red = it didn't work**, plus white while recording. Success and failure also differ in pattern (one long flash, two quick blinks), so they can be told apart without seeing red and green.
+
+| Wand State | LED Pattern | Meaning |
 | :--- | :--- | :--- |
 | **Off (deep sleep, or on a table)** | Off (`0 µA` asleep) | Asleep; wakes when picked up |
-| **Not ready (`SETTLING`, `COOLDOWN`)** | Dim steady yellow | Wait: hold it still (~250 ms). Also after a spell that hit the 3 s limit |
-| **Not ready, battery low ($\le$ `WAND_BATTERY_LOW_PCT`, 15 %)** | Blinking yellow | Wait, and charge the wand soon |
+| **Not ready (`SETTLING`, `COOLDOWN`)** | Dim steady yellow | Wait: hold it still (~180 ms), pointing forward (within the aiming cone, −45° to +65°). Also after a spell that ended pointing outside the cone until the wand is brought back, after one that hit the 3 s limit, and while an effect plays |
+| **Not ready, battery low ($\le$ `WAND_BATTERY_LOW_PCT`, 15 %)** | Blinking yellow | Wait, and charge the wand soon (shown with the status lights off too) |
 | **Ready (`IDLE`)** | Dim steady green (~8 % duty) | Cast a spell |
 | **Recording (`ACTIVE`)** | Steady bright white | Recording; hold still to finish the spell |
-| **It worked** | One bright green flash + haptic pulse | Spell recognized and sent to Home Assistant (capture builds: sent to the capture server) |
-| **It didn't work** | Two quick red blinks | Too short, too small, cut off by the 3 s limit (capture builds), unrecognized, or couldn't be sent |
-| **Battery empty** | A few red blinks on wake, then dark | Low-battery shutdown (Section 7, Tier 3): charge it |
-| **Wi-Fi Provisioning AP** (setup) | Slow blue breathing | SoftAP captive portal active |
-| **BNO085 Calibration** (setup) | Purple pulse; green flash per pose | One-time accel + gyro DCD calibration: hold still in each pose |
-| **Calibration: lay it down** (setup) | Steady purple | Poses done; lay the wand flat and untouched for 3 s |
+| **Caught** (capture builds) | One bright green flash | The capture reached the PC or the data-collection server |
+| **Not caught** | Two quick red blinks | Too short, too small, cut off by the 3 s limit, or couldn't be sent |
 
-All LEDs show the same color (`led_status_set()` writes every populated LED).
+### 6.3 Haptics: Why a DRV2605L and an LRA on the Custom PCB
+
+The prototype drives a coin **ERM** (a motor spinning an off-centre weight) from a MOSFET with PWM (Section 2.3). That's enough to try the patterns, but an ERM takes tens of milliseconds to spin up and as long to coast down, so crisp clicks and ticks smear into buzzes. The firmware starts soft steps with a short full-strength kick; it can't stop the motor any faster than coasting, because braking needs the motor driven backwards, which a single MOSFET can't do.
+
+The custom PCB uses an **LRA** (a mass on a spring, driven back and forth at its resonance, as in phones) with a **TI DRV2605L** driver (Section 4.7). An LRA starts and stops in a few milliseconds, but only if it's driven well:
+
+* It must be driven with AC **at its resonant frequency**, which varies from part to part and with mounting and temperature. The DRV2605L measures the actuator's back-EMF and tracks the resonance continuously (*auto-resonance*).
+* For crisp effects the drive must **overdrive** at the start and **brake** at the end by driving against the motion until it stops, judged from the back-EMF. TI calls this closed loop *Smart-Loop*.
+
+Driving an LRA from the ESP32-S3 directly would need an H-bridge plus an analog front end to sense the back-EMF between drive pulses, and a control loop timed to the resonance cycle. Open loop (a fixed frequency and fixed-length braking) is possible with an H-bridge and the MCPWM peripheral, but a fixed frequency loses strength as soon as the resonance drifts, and fixed braking leaves a buzz or kicks back. That's a driver chip's whole job, so it isn't worth rebuilding. Alternatives with the same closed loop exist (other LRA drivers with auto-resonance and braking); the DRV2605L is the common, well-documented choice, and it can drive an ERM too.
+
+**Firmware fit.** A pattern is a list of (strength, duration) steps ([main/haptic.h](../main/haptic.h)). The DRV2605L can't store waveforms of its own design: its only waveforms are a ROM library of 123 effects licensed from Immersion (one library for LRAs). TI's DRV2604L is the variant with RAM for custom waveforms instead of the library. The DRV2605L offers two ways to play a pattern:
+
+* **Library effects in its sequencer:** up to eight slots, each an effect ID or a wait (in 10 ms steps, up to 1.27 s), started with one I2C write. The effects come with their overdrive and braking already tuned, so clicks and ticks are as crisp as the actuator allows, and the ESP32 does nothing while they play.
+* **Real-time playback (RTP):** the ESP32 writes a strength to register `0x02` and the chip holds it, driving the LRA at resonance in closed loop, until the next write. This is how custom shapes are made, and it is what `haptic.cpp` already does for the ERM (a timer moves through the steps).
+
+Every pattern except Expecto Patronum's has a close library match:
+
+| Pattern | Steps today | DRV2605L sequence |
+| :--- | :--- | :--- |
+| Expecto Patronum | Rising 27 % → 100 % over 1.15 s | No match of that length (the ramp-ups are shorter): **RTP** |
+| Avada Kedavra | 100 % for 130 ms | Strong Click 100 % (1), or Strong Buzz (14) |
+| Arresto Momentum | 4 pulses at 100/78/59/43 %, gaps 170, 270, 420 ms | Transition Click 1–4 (58–61: 100/80/60/40 %) with waits 170, 270, 420 ms (7 slots) |
+| Alohomora | Wait 450 ms, click, 110 ms, click | Wait 450, Sharp Click (4), wait 110, Sharp Click (4) |
+| Petrificus Totalus | 100 % for 150 ms | Strong Buzz (14) or Buzz 1 (47) |
+| Specialis Revelio | Wait 650 ms, light tick, 150 ms, light tick | Wait 650, Sharp Tick 3 (26), wait 150, Sharp Tick 3 (26) |
+| Fizzle | Weak sputter (35/27/24 %) | Transition Click 4 (61), wait 60, Transition Click 5 (62), wait 80, Transition Click 5 (62) |
+| Calibration | Tick per pose, long buzz at the end | Sharp Tick 1 (24); 750 ms Alert (15) |
+
+**Recommendation:** use the library for the clicks, ticks and jolts, where TI's tuned braking is the reason for the chip, and RTP for Expecto Patronum's swell. The datasheet gives no lengths for most effects, so check each sequence against its light animation on the bench. Each pattern in [main/spell_feedback.cpp](../main/spell_feedback.cpp) would then carry both forms: its steps for the prototype's ERM, and its sequence for the DRV2605L, with no sequence meaning "play the steps by RTP". The DRV2605L backend will be written when the LRA is chosen and can be felt.
+
+### 6.4 Sound: Optional Speaker
+
+The wand can carry a small speaker for spell sounds (Section 4.8): a **phone-style microspeaker** (≈ 11 × 15 × 3 mm, or 8–15 mm round) and a **MAX98357A** I2S class-D amplifier, which needs no audio codec or master clock and runs straight from the battery.
+
+* **What it can play:** in a ≈ 1 cc back volume a microspeaker this size resonates around 800 Hz, so chimes, sparkles, whooshes and voices work; deep booms don't.
+* **Power:** ≈ 150 mA while playing at a moderate volume (estimate), only during effects; `FB_EN` LOW shuts the amplifier down otherwise.
+* **The IMU:** the game rotation vector ignores the magnetometer, so the speaker's magnet doesn't matter; its vibration does, and is covered by the pause during effects.
+* **Sounds:** make them or license them; don't take them from the films.
+* **Instead:** Home Assistant can play a spell's sound on the room's speakers (an automation on the spell event), which needs no hardware but arrives later than the wand's own effect.
+
+The firmware has no sound backend yet; the footprint is on the PCB so it can be added.
 
 ### `menuconfig` → Magic Wand Hardware
 
@@ -451,14 +539,23 @@ All LEDs show the same color (`led_status_set()` writes every populated LED).
 | `WAND_BATTERY_CHECK_INTERVAL_MIN` | 60 | How often a sleeping wand wakes to check the battery; also the longest wait before a shut-down wand on USB power comes back on |
 | `WAND_LP5813_MAX_CURRENT_51MA` | n | Sink range 25.5 mA (n) or 51 mA (y) |
 | `WAND_LP5813_DC_RED/GREEN/BLUE` | 200 / 160 / 200 | Peak current per color (value/255 × range); average = peak / N. Also the white balance |
-| `WAND_HAPTIC_GPIO` | 7 | `-1` if no motor is fitted |
-| `WAND_HAPTIC_PULSE_MS` | 40 | Pulse on accepted spell |
+| `WAND_HAPTIC_GPIO` | 7 | Prototype ERM MOSFET gate (PWM); `-1` if no motor is fitted |
+| `WAND_HAPTIC_PULSE_MS` | 40 | Calibration tick length; spell vibrations are patterns in `spell_feedback.cpp` |
 
-**Implementation notes (`main/led_status.cpp`):**
+### `menuconfig` → Magic Wand Feedback
+
+| Option | Default | Meaning |
+| :--- | :--- | :--- |
+| `WAND_FIZZLE` | y | A cast the recognizer thinks is probably a spell, but not surely enough, fizzles |
+| `WAND_STATUS_LIGHTS` | n | Show the status lights (Section 6.2) in recognize builds too; capture builds always show them |
+
+**Implementation notes (`main/led_status.cpp`, `main/haptic.cpp`):**
+* **Layers:** an effect animation over a flash notification over a long-running mode (portal, calibration) over the base state. Status states light every LED the same; effects set each LED.
 * **LP5813:** EN HIGH → wait 2 ms → `chip_en = 1` → `Dev_Config_0` (boost VOUT code `(mV − 3000)/100` in bits 5:1, max-current bit 0) → `Dev_Config_1` (`led_mode` = N scans in bits 6:4) → `Dev_Config_12 = 0x0B` → update command `0x55` → read `config_err_status` (`0x300`) → enable the 3N dots (`led_en_1/2`) → per-dot current (`0x034`…) → PWM (`0x044`…) per state. Registers `0x1xx`–`0x3xx` use I2C address base+1…+3. Before deep sleep: PWM 0, `chip_en = 0`, EN LOW + `gpio_hold_en()`. EN is exempt from light-sleep pad isolation (otherwise the pull-down would shut the chip off and wipe its registers).
 * **`GPIO_PWM`:** three LEDC channels on the RC_FAST clock with `LEDC_SLEEP_MODE_KEEP_ALIVE`, so glows stay steady through Auto Light-Sleep; pins driven LOW and held before deep sleep.
 * **`OMGS3_ONBOARD`:** RMT bytes encoder on `IO35` (0.1 µs ticks, WS2812B timings, 300 µs latch gap). The channel is enabled only for each ≈ 30 µs frame, because an enabled RMT channel holds a PM lock that blocks Auto Light-Sleep. `IO34` (drive strength 3) goes HIGH, then 1 ms later the color is sent; dark states drop `IO34` instead of sending black, and unchanged colors aren't resent.
 * With any other backend the onboard WS2812B (`IO34`/`IO35`) is driven and held LOW. Before deep sleep both pins are driven LOW and held in every case.
+* **Haptic (ERM):** LEDC timer 1 / channel 3 (timer 0 and channels 0–2 are the `GPIO_PWM` LEDs'), 20 kHz on the RC_FAST clock, 8-bit. Pattern steps run from an `esp_timer`; a step below full strength that starts the motor begins with a 15 ms full-strength kick. Light sleep is blocked only while a pattern plays; before deep sleep the gate is driven LOW and held.
 
 ---
 
@@ -482,7 +579,7 @@ Target: **≈ 150–170 µA** (prototype after Mods M1/M3), **≈ 80–90 µA** 
    * `battery_fg_prepare_deep_sleep()`: MAX17048 `HIBRT = 0xFFFF` (forced hibernate, 3 µA). `battery_fg_init()` restores `0x8030` on wake.
 2. **BNO wake source (≈ 0.13 mA BNO085 / 0.06 mA BNO086):** `enter_wake_on_motion_sleep()` disables the 100 Hz reports, enables the accel-only stability detector with `wakeupEnabled`/`alwaysOnEnabled`, puts the hub in SH-2 sleep, and drains SHTP until `HINTN` stays HIGH for 50 ms.
 3. **Pins latched:** `CS`/`RST`/`WAKE` HIGH, **`SCLK`/`MOSI` HIGH and `MISO` pulled up** (Mod M4), all with `gpio_hold_en()`; `gpio_deep_sleep_hold_en()`; EXT0 wake on `IO14` LOW with the RTC pull-up; `esp_deep_sleep_start()`.
-4. **Wake:** `HINTN` LOW → boot → `gpio_deep_sleep_hold_dis()`, `release_bno_deep_sleep_holds()` → re-init. Static IP + RTC-cached BSSID fast scan hides reconnect behind the 250 ms settle and the cast.
+4. **Wake:** `HINTN` LOW → boot → `gpio_deep_sleep_hold_dis()`, `release_bno_deep_sleep_holds()` → re-init. Static IP + RTC-cached BSSID fast scan hides reconnect behind the 180 ms settle and the cast.
 5. **Battery check:** a timer also wakes the wand every `WAND_BATTERY_CHECK_INTERVAL_MIN` (60 min). `battery_guard_early_boot()` reads the fuel gauge before anything else starts or any pin hold is released and, if the battery is fine, goes straight back to sleep with the IMU untouched. Each check is a short boot with no Wi-Fi, ≈ 2–3 µA averaged over the hour (estimate). If the battery is low, the wand shuts down (Tier 3).
 
 ### Tier 3: Low-Battery Shutdown
@@ -545,7 +642,8 @@ Only 8 µA → 7 µA (ESP32-S3 Table 5-10), and you lose the RTC pull-up on `IO1
 | :--- | :--- |
 | Move SPI to IO MUX pins `IO10–13` | No speed or sleep-current difference at 3 MHz; costs pins |
 | Remove OMGS3 red/yellow LEDs or the `VBUS` divider | All powered from USB `5V`, never from the battery |
-| Power-gate the IMU | It must stay powered for wake-on-motion || Addressable LEDs with a power switch | More parts and current; plain RGB + LP5813 does the same for 0.1 µA |
+| Power-gate the IMU | It must stay powered for wake-on-motion |
+| Addressable LEDs with a power switch | More parts and current; plain RGB + LP5813 does the same for 0.1 µA |
 
 ---
 

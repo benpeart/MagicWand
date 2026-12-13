@@ -5,7 +5,7 @@
 #include "esp_log.h"
 #include "queues.h"
 #include "data_types.h"
-#include "led_status.h"
+#include "spell_feedback.h"
 #include "wand_stats.h"
 #include "model.h"
 
@@ -26,10 +26,10 @@ static const char *TAG = "inference_task";
 #define INFER_TASK_PRIORITY  3 // Below gesture_task (4) and BNO08x tasks (5, 6, 7)
 #define INFER_TASK_STACK     (10 * 1024)
 
-// Anti-false-positive gating (buttonless wand):
-//   - Top-1 softmax probability must reach >= 0.85
-//   - Margin (Top-1 - Top-2) must reach >= 0.30
-//   - Class 0 (GESTURE_NONE / negative) is always rejected
+// Anti-false-positive gating (buttonless wand). A spell is cast only when:
+//   - its softmax probability reaches >= 0.85, and
+//   - it leads the runner-up by >= 0.30.
+// Class 0 (GESTURE_NONE, "not a spell": positioning and handling) is never cast.
 #define CONFIDENCE_THRESHOLD 0.85f
 #define MARGIN_THRESHOLD     0.30f
 
@@ -196,6 +196,8 @@ static bool populate_input_tensor(const GestureWindow *win)
 // =========================================================================
 // Output Decoding with Top-1 / Top-2 Margin Rejection
 // =========================================================================
+// Returns the spell to cast, or GESTURE_NONE. *out_raw_best is the most likely
+// class even when it isn't confident enough to cast.
 static GestureType decode_output(float *out_top1, float *out_margin, int *out_raw_best)
 {
     TfLiteTensor *out = interpreter->output(0);
@@ -312,6 +314,7 @@ static void inference_task(void *arg)
 
         if (g != GESTURE_NONE)
         {
+            spell_feedback_spell(g); // The effect plays at once; Home Assistant follows
             GestureEvent ev = {};
             ev.timestamp_us = capture_ts;
             ev.gesture = g;
@@ -332,7 +335,10 @@ static void inference_task(void *arg)
         {
             ESP_LOGI(TAG, "Rejected (raw_class=%s, conf=%.3f, margin=%.3f, infer=%.2f ms)",
                      gesture_type_to_string((GestureType)raw_best), top1, margin, infer_us / 1000.0f);
-            led_status_flash(WAND_LED_ERROR, 450);
+            // Most likely a spell, but not surely: a cast the wand couldn't read, so it
+            // fizzles. Most likely "not a spell": the user was only moving the wand.
+            if (raw_best > (int)GESTURE_NONE)
+                spell_feedback_fizzle();
             wand_stats_spell_rejected(); // Rising rejections suggest retraining or recalibrating
         }
     }

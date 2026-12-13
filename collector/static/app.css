@@ -6,17 +6,20 @@ body.app { display: flex; flex-direction: column; min-height: 100vh; }
 button.small { min-height: 2.4rem; padding: 0.3rem 0.8rem; font-size: 0.95rem; }
 .points { font-size: 1.3rem; font-weight: 700; color: var(--accent); }
 .banner { background: #4a2330; color: #ffd9d9; padding: 0.6rem 1rem; text-align: center; font-size: 1.1rem; }
+/* The whole window, not style.css's centred 960 px column: fitDrawings() measures its width. */
 .screen { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
-  padding: 1rem; text-align: center; gap: 0.8rem; }
+  width: 100%; max-width: none; margin: 0; box-sizing: border-box; padding: 1rem; text-align: center; gap: 0.8rem; }
 .title { font-size: clamp(2rem, 6vw, 3.4rem); color: var(--accent); margin: 0; font-family: Georgia, serif; }
 .say { font-size: clamp(1.25rem, 3.2vw, 1.8rem); max-width: 40rem; margin: 0; }
 .hint { font-size: 1.2rem; color: var(--muted); min-height: 1.5em; margin: 0; }
 .icon { font-size: clamp(4rem, 14vw, 7rem); line-height: 1; }
-.pair, .compare { display: flex; gap: 1.2rem; flex-wrap: wrap; justify-content: center; align-items: center; }
+/* Drawings to compare stay side by side; app.js fitDrawings() sizes them to fit the window. */
+.pair, .compare { display: flex; gap: 1.2rem; flex-wrap: nowrap; justify-content: center; align-items: center; }
 .compare figure, .pair figure { margin: 0; }
-.compare figcaption, .pair figcaption { color: var(--muted); margin-top: 0.3rem; }
+.compare figcaption, .pair figcaption { color: var(--muted); margin-top: 0.3rem; font-size: 1.1rem; }
 canvas.big { width: min(70vw, 52vh); height: min(70vw, 52vh); }
 canvas.mid { width: min(42vw, 38vh); height: min(42vw, 38vh); }
+canvas.third { width: min(28vw, 32vh); height: min(28vw, 32vh); }
 canvas.icon-c { width: 7rem; height: 7rem; }
 .choices { display: flex; gap: 0.8rem; justify-content: center; flex-wrap: wrap; padding: 0.8rem 1rem 1.4rem; min-height: 5.5rem; }
 .choices button { font-size: 1.35rem; min-height: 4.2rem; min-width: 11rem; border-radius: 16px; }

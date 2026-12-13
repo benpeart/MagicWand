@@ -1,23 +1,36 @@
 """The wand's spell detector (main/gesture_task.cpp) in Python, for tuning.
 
-Replays a raw IMU stream (main/raw_stream.h, recorded by tools/coach_detection.py)
-through the same state machine as the firmware, with any settings, and reports
-what it would have detected. check_parity() compares a replay with the firmware
-settings against the states the wand itself recorded, which shows this copy
-still matches the firmware.
+Replays a raw IMU stream (main/raw_stream.h, recorded with each session by the
+data-collection server, collector/) through the same state machine as the
+firmware, with any settings, and reports what it would have detected.
+check_parity() compares a replay with the firmware settings against the states
+the wand itself recorded, which shows this copy still matches the firmware.
+tools/tune_detection.py uses it; tools/tune_detection.md explains both.
 
 Keep in step with gesture_task.cpp: SETTLING (just picked up) arms to IDLE after
-STILL_MS of energy below the stop threshold off the table; IDLE starts a spell
-(ACTIVE) when energy rises above the start threshold with the wand aimed within
-the pitch limits; ACTIVE ends after STILL_MS still (a spell, or "too short" if
-the motion lasted under MIN_GESTURE_MS) or at MAX_GESTURE_MS (COMPLETING, then
-COOLDOWN until still again). Picking the wand up off the table restarts SETTLING.
+STILL_MS of energy below the stop threshold off the table, held within the
+ready pitch limits; IDLE starts a spell (ACTIVE) when energy rises above the
+start threshold and the wand was aimed within the pitch limits where the motion
+began (its last still reading); ACTIVE ends after STILL_MS still, relative to
+the spell's peak energy (STOP_REL) (a spell, or
+"too short" if the motion lasted under MIN_GESTURE_MS) and re-arms at once if
+the wand is within the ready limits, or waits in COOLDOWN until it is held
+still within them; at MAX_GESTURE_MS it goes to COMPLETING, then COOLDOWN.
+Picking the wand up off the table restarts SETTLING. The ready limits and the
+aim check at the motion's start are the positioning-move rules
+(docs/spell_detection_design.md §7); sessions recorded before them replay
+with both off. Not modelled: the pause while a spell's effect plays (IDLE ->
+COOLDOWN), which only recognize builds have; sessions are recorded with
+capture builds.
+
+Run on its own, it checks that parity for each session folder given:
+    python tools/detector.py data/sessions/*/*
 """
-import base64
 import json
 import math
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 
@@ -26,9 +39,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 SETTLING, IDLE, ACTIVE, COMPLETING, COOLDOWN = range(5)
 STATE_NAMES = ["settling", "idle", "active", "completing", "cooldown"]
 ON_TABLE = 1
+IN_HAND = (2, 3, 4)  # STATIONARY, STABLE, MOTION: arming needs one (not ON_TABLE, nor unclassified yet)
 PRE_TRIGGER_SAMPLES = 21
 POST_PADDING_SAMPLES = 16
 RING_CAPACITY = 448
+SAMPLE_US = 10000  # 100 Hz
 
 RECORD = np.dtype([("t_us", "<i8"), ("now_us", "<i8"),
                    ("ax", "<f4"), ("ay", "<f4"), ("az", "<f4"), ("gx", "<f4"), ("gy", "<f4"), ("gz", "<f4"),
@@ -38,12 +53,19 @@ assert RECORD.itemsize == 64
 
 # Firmware values (gesture_task.cpp, gesture_normalize.h, data_types.h).
 FIRMWARE = {
-    "start": 1.0, "stop": 0.45, "alpha": 0.25, "still_ms": 250, "min_ms": 200, "max_ms": 3000,
+    "start": 1.0, "stop": 0.45, "alpha": 0.25, "still_ms": 180, "min_ms": 200, "max_ms": 3000,
     "post_padding_ms": 150, "pitch_min": -45.0, "pitch_max": 65.0, "accel_ref": 2.0, "gyro_ref": 1.5,
-    # Candidate rules (off in the firmware): a spell must reach this smoothed
-    # energy at some point, and last at least min_ms is already above.
+    # Positioning-move rules: arm only when held still within the ready pitch
+    # limits, and check the aim where the motion began (1) or mid-swing (0).
+    "ready_min": -45.0, "ready_max": 65.0, "aim_at_onset": 1,
+    # A spell ends when the energy stays below this fraction of its peak (or the
+    # stop threshold, if higher) for still_ms.
+    "stop_rel": 0.15,
+    # Candidate rule (off in the firmware): a spell must reach this smoothed energy.
     "min_peak": 0.0,
 }
+# What the rules' settings were before the firmware had them (both off).
+RULES_OFF = {"ready_min": -90.0, "ready_max": 90.0, "aim_at_onset": 0}
 
 
 def settings_from_header(header):
@@ -54,17 +76,49 @@ def settings_from_header(header):
                          ("alpha", "smooth_alpha"), ("still_ms", "still_ms"), ("min_ms", "min_gesture_ms"),
                          ("max_ms", "max_gesture_ms"), ("post_padding_ms", "post_padding_ms"),
                          ("pitch_min", "aim_pitch_min_deg"), ("pitch_max", "aim_pitch_max_deg"),
-                         ("accel_ref", "motion_accel_ref_mps2"), ("gyro_ref", "motion_gyro_ref_radps")):
+                         ("accel_ref", "motion_accel_ref_mps2"), ("gyro_ref", "motion_gyro_ref_radps"),
+                         ("ready_min", "ready_pitch_min_deg"), ("ready_max", "ready_pitch_max_deg"),
+                         ("aim_at_onset", "aim_at_onset"), ("stop_rel", "stop_rel")):
         if theirs in h:
             s[ours] = h[theirs]
+    if h and "aim_at_onset" not in h:  # Recorded before the positioning-move rules
+        s.update(RULES_OFF)
+    if h and "stop_rel" not in h:  # Recorded before the relative end of a spell (2.4.1)
+        s["stop_rel"] = 0.0
     return s
 
 
-def load_session(path):
-    with open(path, encoding="utf-8") as f:
-        sess = json.load(f)
-    sess["records"] = np.frombuffer(base64.b64decode(sess["records_b64"]), dtype=RECORD)
-    return sess
+def load_session(folder):
+    """A data-collection session folder (docs/data_collection.md §9): its stream
+    records, the wand's hello (settings), its events, and the offset between
+    server time (s) and wand time (us), from when stream batches arrived."""
+    folder = Path(folder)
+    with open(folder / "session.json", encoding="utf-8") as f:
+        meta = json.load(f)
+    records = np.fromfile(folder / "stream.bin", dtype=RECORD)
+    events_path = folder / "events.jsonl"
+    if not events_path.exists():  # A copy may keep it next to the folder
+        events_path = folder.parent / f"{folder.name}.events.jsonl"
+    with open(events_path, encoding="utf-8") as f:
+        events = [json.loads(line) for line in f if line.strip()]
+    pairs = []  # (server time s, wand time us)
+    index = folder / "stream_index.jsonl"
+    if index.exists():
+        with open(index, encoding="utf-8") as f:
+            pairs = [(r["t"], r["wand_now_us"]) for r in map(json.loads, f) if r.get("wand_now_us")]
+    if not pairs:  # Older copies: the detector state changes the server logged
+        pairs = [(e["t"], e["wand_now_us"]) for e in events if e["type"] == "wand_state" and e.get("wand_now_us")]
+    # A wand that restarted mid-session starts its clock again: keep the part before.
+    back = np.flatnonzero(np.diff(records["now_us"].astype(np.int64)) < 0)
+    if len(back):
+        print(f"{folder}: the wand restarted during the session; using the first {(back[0] + 1) / 100:.0f} s")
+        records = records[:back[0] + 1]
+        cut = next((i for i in range(1, len(pairs)) if pairs[i][1] < pairs[i - 1][1]), len(pairs))
+        pairs = pairs[:cut]
+    # Arrival is always after the reading: the smallest lag is the closest to the true offset.
+    offset = float(np.percentile([t - us / 1e6 for t, us in pairs], 5)) if pairs else None
+    return {"path": str(folder), "meta": meta, "header": meta.get("wand_hello") or {}, "records": records,
+            "events": events, "clock_offset_s": offset}
 
 
 def raw_energy(rec, s):
@@ -98,13 +152,15 @@ def ema(raw, alpha, first=None):
 
 
 class Detection:
-    __slots__ = ("trigger", "end", "kind", "peak")
+    """cut_off: the motion ran into MAX_GESTURE_MS, so the end may be missing; the
+    wand reports it as a failure (red blinks) and the app doesn't use it."""
+    __slots__ = ("trigger", "end", "kind", "peak", "cut_off")
 
-    def __init__(self, trigger, end, kind, peak):
-        self.trigger, self.end, self.kind, self.peak = trigger, end, kind, peak
+    def __init__(self, trigger, end, kind, peak, cut_off=False):
+        self.trigger, self.end, self.kind, self.peak, self.cut_off = trigger, end, kind, peak, cut_off
 
     def __repr__(self):
-        return f"Detection({self.kind}, {self.trigger}..{self.end}, peak {self.peak:.2f})"
+        return f"Detection({self.kind}{', cut off' if self.cut_off else ''}, {self.trigger}..{self.end}, peak {self.peak:.2f})"
 
 
 def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
@@ -120,12 +176,15 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
     start, stop, still_us = s["start"], s["stop"], s["still_ms"] * 1000
     min_ms, max_ms, post_us = s["min_ms"], s["max_ms"], s["post_padding_ms"] * 1000
     pmin, pmax, min_peak = s["pitch_min"], s["pitch_max"], s["min_peak"]
+    rmin, rmax, at_onset = s["ready_min"], s["ready_max"], bool(s["aim_at_onset"])
+    stop_rel = s.get("stop_rel", 0.0)
 
     state = int(rec["state"][0]) if initial_state is None else initial_state
     last_stab = int(stab[0])
     settle_ts = still_ts = cool_ts = gesture_ts = deadline = 0
     since = trigger = 0
     peak = 0.0
+    still_pitch = float(pitch[0])
     out = []
     for i in range(len(rec)):
         t = int(now[i])
@@ -138,8 +197,12 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
         e = energy[i]
         above = e > start
         below = e < stop
+        p = float(pitch[i])
+        ready = rmin <= p <= rmax
+        if below:
+            still_pitch = p
         if state == SETTLING:
-            if below and st != ON_TABLE:
+            if below and ready and st in IN_HAND:
                 if settle_ts == 0:
                     settle_ts = t
                 elif t - settle_ts >= still_us:
@@ -147,13 +210,14 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
             else:
                 settle_ts = 0
         elif state == IDLE:
-            if st != ON_TABLE and above and pmin <= pitch[i] <= pmax:
+            aim = still_pitch if at_onset else p
+            if st != ON_TABLE and above and pmin <= aim <= pmax:
                 state = ACTIVE
                 gesture_ts, still_ts, since, trigger, peak = t, 0, 0, i, e
         elif state == ACTIVE:
             since += 1
             peak = max(peak, e)
-            if below:
+            if e < max(stop, stop_rel * peak):
                 if still_ts == 0:
                     still_ts = t
             else:
@@ -168,7 +232,8 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
                     state = IDLE
                 elif still_done:
                     out.append(Detection(trigger, i, "spell" if peak >= min_peak else "weak", peak))
-                    state = IDLE
+                    state = IDLE if ready else COOLDOWN
+                    cool_ts = 0
                 else:
                     state = COMPLETING
                     deadline = t + post_us
@@ -176,11 +241,11 @@ def run(rec, s, energy=None, pitch=None, initial_state=None, states_out=None):
             since += 1
             peak = max(peak, e)
             if t >= deadline or PRE_TRIGGER_SAMPLES + since + 1 >= RING_CAPACITY - 2:
-                out.append(Detection(trigger, i, "spell" if peak >= min_peak else "weak", peak))
+                out.append(Detection(trigger, i, "spell" if peak >= min_peak else "weak", peak, cut_off=True))
                 state = COOLDOWN
                 cool_ts = 0
         elif state == COOLDOWN:
-            if below:
+            if below and ready:
                 if cool_ts == 0:
                     cool_ts = t
                 elif t - cool_ts >= still_us:
@@ -227,24 +292,24 @@ def normalizer_accepts(rec, det, key=None):
     return _norm_cache[ck]
 
 
-def to_wand_time(sess, t_pc):
-    """PC time (s) -> wand esp_timer time (us), from the stream's arrival times."""
-    return int((t_pc - sess["clock_offset_s"]) * 1e6)
+def to_wand_time(sess, t_server):
+    """Server time (s) -> wand esp_timer time (us), from the stream's arrival times."""
+    return int((t_server - sess["clock_offset_s"]) * 1e6)
 
 
-def phases_in_wand_time(sess):
-    out = []
-    for p in sess["phases"]:
-        out.append(dict(p, a_us=to_wand_time(sess, p["t_start"]), b_us=to_wand_time(sess, p["t_end"])))
-    return out
-
-
-def fmt_settings(s, keys=("start", "stop", "still_ms", "min_ms", "min_peak", "pitch_min", "pitch_max")):
+def fmt_settings(s, keys=("start", "stop", "still_ms", "min_ms", "min_peak", "pitch_min", "pitch_max",
+                          "ready_min", "ready_max", "aim_at_onset")):
     return ", ".join(f"{k}={s[k]:g}" for k in keys)
 
 
 if __name__ == "__main__":
-    for path in sys.argv[1:]:
+    import glob
+    paths = [p for pattern in sys.argv[1:] for p in sorted(glob.glob(pattern)) or [pattern]]
+    paths = [p for p in paths if os.path.isfile(os.path.join(p, "stream.bin"))]
+    if not paths:
+        sys.exit("No session folders (with stream.bin) found. Copy the sessions from the server first: "
+                 "tools/tune_detection.md")
+    for path in paths:
         sess = load_session(path)
         s = settings_from_header(sess["header"])
         match, err = check_parity(sess["records"], s)
