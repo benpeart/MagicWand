@@ -32,6 +32,11 @@ CONFIG_SPIRAM_TYPE_AUTO=y
 # Headroom for large allocations (e.g. a bigger model later). Small ones stay
 # in faster internal RAM.
 CONFIG_SPIRAM_USE_MALLOC=y
+# Lets big static buffers live in PSRAM (marked EXT_RAM_BSS_ATTR: the IMU ring
+# and the gesture windows, ~77 KB). Internal RAM must keep room for Wi-Fi,
+# TLS and the task stacks: in 2.4.6 it fell to 2.8 KB free and the collector
+# link dropped whenever a session started streaming.
+CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 
 # =========================================================================
 # Flash layout and firmware updates over Wi-Fi (docs/ota_updates.md)

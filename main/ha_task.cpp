@@ -20,6 +20,7 @@
 #include "freertos/task.h"
 #include "freertos/event_groups.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_system.h"
 #include "esp_app_desc.h"
@@ -770,10 +771,12 @@ static void ha_task(void *arg)
             if (boot_profile_take_report(boot_report, sizeof(boot_report)))
                 esp_mqtt_client_publish(s_mqtt_client, s_topic_boot_profile, boot_report, 0, 1, true);
 
-            // Wake trace (wake_trace.h): ~17 KB, once after a pickup in development builds.
-            static char wake_trace[17408];
-            if (wake_trace_take_report(wake_trace, sizeof(wake_trace)))
+            // Wake trace (wake_trace.h): ~17 KB in PSRAM, once after a pickup in development builds.
+            if (char *wake_trace = wake_trace_take_report())
+            {
                 esp_mqtt_client_publish(s_mqtt_client, s_topic_wake_trace, wake_trace, 0, 1, true);
+                heap_caps_free(wake_trace);
+            }
 
             // Power log (power_log.h): new records come at boot, so about once per wake.
             // Typically ~2.5 KB; at most ~4 KB (24 sleep records, every number at full length).

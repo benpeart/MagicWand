@@ -211,7 +211,12 @@ class CollectorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(cap["drawing"]), 64)
         self.assertEqual(cap["t_end_us"], 1_020_000)
 
-        await wand.send_str(json.dumps({"type": "status", "battery": 77, "cal_accuracy": 3, "rssi": -60}))
+        await wand.send_str(json.dumps({"type": "status", "battery": 77, "cal_accuracy": 3, "rssi": -60,
+                                        "ram_free": 30_000, "ram_min": 25_000}))
+        self.assertFalse((await self.recv_json(browser, "wand"))["wand"]["low_ram"])
+        await wand.send_str(json.dumps({"type": "status", "battery": 77, "ram_free": 10_391, "ram_min": 2_811}))
+        self.assertTrue((await self.recv_json(browser, "wand"))["wand"]["low_ram"])
+        await wand.send_str(json.dumps({"type": "status", "battery": 77, "ram_free": 10_000, "ram_min": 2_700}))
         await wand.send_str(json.dumps({"type": "stream", "on": False, "dropped": 2}))
 
         await browser.send_str(json.dumps({"op": "end", "reason": "completed"}))
@@ -238,6 +243,7 @@ class CollectorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(types[-1], "session_end")
         for t_ in ("wand_stream", "wand_state", "note", "capture"):
             self.assertIn(t_, types)
+        self.assertEqual(types.count("wand_low_ram"), 1)  # Once per connection
         states = [e["state"] for e in events if e["type"] == "wand_state"]
         self.assertEqual(states, ["armed", "active"])
         self.assertTrue((folder / "captures" / "0001.json").exists())

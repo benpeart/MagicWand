@@ -15,6 +15,7 @@ function wandLine(w) {
     s.battery != null ? `battery ${s.battery}%` : null,
     s.cal_accuracy != null ? `calibration ${s.cal_accuracy}/3` : null,
     s.rssi != null ? `Wi-Fi ${s.rssi} dBm` : null,
+    w.low_ram ? `⚠️ short of memory (lowest ${(s.ram_min / 1024).toFixed(1)} KB free)` : null,
     w.busy ? `in a session with ${w.person}` : "free",
   ].filter(Boolean).join(" · ");
 }

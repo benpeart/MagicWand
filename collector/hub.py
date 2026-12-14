@@ -31,6 +31,10 @@ LEASE_RENEW_S = 10
 ORPHAN_S = 10 * 60  # A session with no browser for this long ends ("abandoned")
 LIVE_INTERVAL_S = 0.1  # Live wand updates to browsers, at most this often
 GAP_US = 15_000  # A step between readings longer than this counts readings as lost
+# The wand's lowest free internal RAM since boot (status "ram_min"). Below this the link
+# and the sending of captures start to fail: in 2.4.6 it reached 2.8 KB and the link
+# dropped whenever a session started streaming (2.4.0 ran at 23.5 KB).
+LOW_RAM_BYTES = 15_000
 
 # Events a browser may log (docs/data_collection.md §9). The server logs the rest itself.
 BROWSER_EVENTS = {"step", "prompt", "judgement", "judgement_undo", "reward", "menu", "pc_detection", "answer", "note"}
@@ -48,6 +52,11 @@ class WandConn:
         self.energy = 0.0
         self.streaming = False
         self.last_live = 0.0
+        self.low_ram_logged = False
+
+    def low_ram(self) -> bool:
+        ram_min = self.status.get("ram_min")
+        return isinstance(ram_min, int) and ram_min < LOW_RAM_BYTES
 
     def summary(self) -> dict:
         return {
@@ -59,6 +68,7 @@ class WandConn:
             "energy": round(self.energy, 3),
             "stability": self.stability,
             "streaming": self.streaming,
+            "low_ram": self.low_ram(),
         }
 
     async def send(self, obj: dict) -> None:
@@ -226,8 +236,20 @@ class Hub:
             live.session.event("wand_connected", hello=hello)
             await wand.send({"cmd": "stream", "seconds": LEASE_S})
         log.info("Wand %s connected (firmware %s)", device_id, hello.get("firmware"))
+        self._check_ram(wand, live)
         await self.notify_lobby()
         return wand
+
+    def _check_ram(self, wand: WandConn, live: "LiveSession | None") -> None:
+        """Log once per connection when the wand runs short of internal RAM (LOW_RAM_BYTES)."""
+        if wand.low_ram_logged or not wand.low_ram():
+            return
+        wand.low_ram_logged = True
+        log.warning("Wand %s is short of internal RAM: %s bytes free, lowest %s (firmware %s)", wand.device_id,
+                    wand.status.get("ram_free"), wand.status.get("ram_min"), wand.hello.get("firmware"))
+        if live:
+            live.session.event("wand_low_ram", ram_free=wand.status.get("ram_free"),
+                               ram_min=wand.status.get("ram_min"))
 
     async def wand_disconnected(self, wand: WandConn) -> None:
         if self.wands.get(wand.device_id) is wand:
@@ -289,6 +311,7 @@ class Hub:
             await self._capture(wand, live, text, msg)
         elif msg.get("type") == "status":
             wand.status = {k: v for k, v in msg.items() if k != "type"}
+            self._check_ram(wand, live)
             if live:
                 await live.broadcast({"type": "wand", "wand": wand.summary()})
             await self.notify_lobby()

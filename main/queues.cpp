@@ -1,4 +1,5 @@
 #include "queues.h"
+#include "esp_attr.h"
 #include <string.h>
 
 #define FUSION_POOL_SLOTS 2
@@ -7,7 +8,8 @@ QueueHandle_t g_fusion_queue = NULL;
 QueueHandle_t g_gesture_queue = NULL;
 
 static QueueHandle_t s_fusion_free_queue = NULL;
-static GestureWindow s_window_pool[FUSION_POOL_SLOTS];
+// In PSRAM (~52 KB): internal RAM is kept for Wi-Fi, TLS and task stacks.
+EXT_RAM_BSS_ATTR static GestureWindow s_window_pool[FUSION_POOL_SLOTS];
 
 void queues_init(void)
 {

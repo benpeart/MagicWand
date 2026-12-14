@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "boot_profile.h"
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "sdkconfig.h"
 
@@ -23,7 +24,9 @@ typedef struct __attribute__((packed))
     uint8_t state;
 } trace_row_t;
 
-static trace_row_t s_rows[MAX_ROWS];
+// In PSRAM, and only after a pickup: internal RAM is too short for it (in
+// 2.4.5-2.4.6 these buffers were static and the collector link starved).
+static trace_row_t *s_rows;
 static int s_count;
 static int64_t s_start_us; // Sample time of the first row
 static bool s_active;      // Recording (gesture_task only)
@@ -43,8 +46,12 @@ static int16_t clamp16(float v)
 
 void wake_trace_begin(void)
 {
-    s_active = strcmp(boot_profile_cause(), "motion") == 0;
+    s_active = false;
     s_count = 0;
+    if (strcmp(boot_profile_cause(), "motion") != 0 || s_rows)
+        return;
+    s_rows = (trace_row_t *)heap_caps_malloc(MAX_ROWS * sizeof(trace_row_t), MALLOC_CAP_SPIRAM);
+    s_active = s_rows != NULL;
     s_start_us = 0;
 }
 
@@ -94,26 +101,40 @@ static size_t base64(const uint8_t *in, size_t n, char *out, size_t cap)
     return o;
 }
 
-bool wake_trace_take_report(char *buf, size_t len)
+char *wake_trace_take_report(void)
 {
-    if (s_reported || !buf || !__atomic_load_n(&s_complete, __ATOMIC_ACQUIRE))
-        return false;
+    if (s_reported || !__atomic_load_n(&s_complete, __ATOMIC_ACQUIRE))
+        return NULL;
     s_reported = true;
+    const size_t bytes = (size_t)s_count * sizeof(trace_row_t);
+    const size_t len = 128 + (bytes + 2) / 3 * 4;
+    char *buf = (char *)heap_caps_malloc(len, MALLOC_CAP_SPIRAM);
+    if (!buf)
+    {
+        heap_caps_free(s_rows);
+        s_rows = NULL;
+        return NULL;
+    }
     int off = snprintf(buf, len, "{\"cycle\":%lu,\"rate_hz\":100,\"fmt\":\"<H3h3h4hBB\",\"n\":%d,\"data\":\"",
                        (unsigned long)boot_profile_cycle(), s_count);
-    if (off <= 0 || (size_t)off >= len)
-        return false;
-    const size_t b = base64((const uint8_t *)s_rows, (size_t)s_count * sizeof(trace_row_t), buf + off, len - off);
+    size_t b = 0;
+    if (off > 0 && (size_t)off < len)
+        b = base64((const uint8_t *)s_rows, bytes, buf + off, len - off);
+    heap_caps_free(s_rows);
+    s_rows = NULL;
     if (b == 0 || (size_t)off + b + 3 > len)
-        return false;
+    {
+        heap_caps_free(buf);
+        return NULL;
+    }
     memcpy(buf + off + b, "\"}", 3);
-    return true;
+    return buf;
 }
 
 #else
 
 void wake_trace_begin(void) {}
 bool wake_trace_add(const RawImuSample *, uint8_t) { return false; }
-bool wake_trace_take_report(char *, size_t) { return false; }
+char *wake_trace_take_report(void) { return NULL; }
 
 #endif

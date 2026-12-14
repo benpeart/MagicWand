@@ -3,6 +3,7 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
 #include <esp_timer.h>
+#include <esp_attr.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
 #include <esp_log.h>
@@ -234,9 +235,11 @@ static bool imu_snapshot(ImuLatest *out, uint32_t *last_seq)
     return fresh;
 }
 
-// Holds the longest capture (300 + 21 + 16 = 337 @ 100 Hz) plus the raw pre-roll
+// Holds the longest capture (300 + 21 + 16 = 337 @ 100 Hz) plus the raw pre-roll.
+// In PSRAM (~25 KB): internal RAM is kept for Wi-Fi, TLS and task stacks. Only
+// tasks touch it, 100 times a second, which PSRAM handles easily.
 #define RING_CAPACITY           RAW_CAPTURE_SAMPLES
-static RawImuSample ring_buffer[RING_CAPACITY];
+EXT_RAM_BSS_ATTR static RawImuSample ring_buffer[RING_CAPACITY];
 static int ring_head = 0;
 static int ring_count = 0;
 

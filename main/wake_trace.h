@@ -18,6 +18,11 @@
 // ay az (mm/s^2, linear acceleration), int16 qw qx qy qz (x 30000), uint8
 // stability (0 unknown, 1 on table, 2 stationary, 3 stable, 4 motion), uint8
 // detector state (0 settling, 1 armed, 2 active, 3 completing, 4 cooldown).
+//
+// Memory: the rows (~12.5 KB) and the payload (~17 KB) live in PSRAM, and only
+// after a pickup. In 2.4.5-2.4.6 they were static internal RAM; that left
+// ~10 KB free (2.8 KB at the low point) and the collector link dropped
+// whenever a session started streaming.
 // =========================================================================
 
 #include <stdbool.h>
@@ -39,9 +44,9 @@ void wake_trace_begin(void);
 // the trace (then tell ha_task to send it).
 bool wake_trace_add(const RawImuSample *s, uint8_t state);
 
-// ha_task: once, when the trace is complete, writes the JSON payload into buf
-// and returns true.
-bool wake_trace_take_report(char *buf, size_t len);
+// ha_task: once, when the trace is complete, returns the JSON payload (about
+// 17 KB, in PSRAM; free it with heap_caps_free). NULL otherwise.
+char *wake_trace_take_report(void);
 
 #ifdef __cplusplus
 }

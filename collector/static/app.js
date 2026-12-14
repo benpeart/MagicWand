@@ -225,6 +225,7 @@ function wandBanner() {
   if (!S.sessionId || !S.wand) return;
   if (S.wand.connected === false) banner("The wand isn't connected. Pick it up to wake it.");
   else if ((S.wand.status || {}).battery != null && S.wand.status.battery < 15) banner("The wand's battery is low. Ask for help to charge it.");
+  else if (S.wand.low_ram) banner("The wand is short of memory, so spells may not send. Ask for help.");
   else banner(null);
 }
 
@@ -785,6 +786,7 @@ function wandLines() {
   const lines = [`Wand connected${s.battery != null ? `, battery ${s.battery}%` : ""}.`];
   if (s.battery != null && s.battery < 20) lines.push("⚠️ The battery is low: ask for it to be charged soon.");
   if (s.cal_accuracy != null && s.cal_accuracy < 2) lines.push("⚠️ The wand's compass is still settling: wave it in a slow figure 8 a few times.");
+  if (w.low_ram) lines.push("⚠️ The wand is short of memory, so spells may not send. Ask for help.");
   if (w.busy) return { ok: false, lines: [...lines, "Someone else is using the wand right now."] };
   return { ok: true, lines };
 }

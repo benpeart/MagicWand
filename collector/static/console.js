@@ -69,6 +69,7 @@ function wandText(w) {
   if (s.battery != null) parts.push(`battery ${s.battery}%`);
   if (s.cal_accuracy != null) parts.push(`calibration ${s.cal_accuracy}/3`);
   if (s.rssi != null) parts.push(`Wi-Fi ${s.rssi} dBm`);
+  if (w.low_ram) parts.push(`⚠️ short of memory (lowest ${(s.ram_min / 1024).toFixed(1)} KB free)`);
   if (w.busy) parts.push(`in a session${w.person ? " with " + w.person : ""}`);
   return parts.join(" · ");
 }
