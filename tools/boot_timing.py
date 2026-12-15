@@ -167,7 +167,7 @@ def main():
     rows = []
     if args.watch:
         print(f"Waiting for {args.watch} wake-on-motion boots. Leave the wand still on the table "
-              "until it sleeps (45 s), then pick it up and hold it still until it arms.", flush=True)
+              "until it sleeps (15 s), then pick it up and hold it still until it arms.", flush=True)
         while len(rows) < args.watch:
             topic, payload = m.next_message(3600)
             if topic != f"{base}/boot_profile" or not payload:

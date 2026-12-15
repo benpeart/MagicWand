@@ -149,7 +149,7 @@ python tools/boot_timing.py --broker <broker IP> --watch 10             # sends 
 
 * **`--quiet`** times boots the way they run on battery: logging costs about 50 ms per wake.
 * **`--motion`** keeps the wake-on-motion sensor armed during the timed sleep. Leave the wand still: any wake before the timer is reported as `WOKE EARLY`, which is a false wake.
-* **`--watch N`** is for real use on battery: unplug the wand, let it sleep (45 s on the table), pick it up, and repeat. It shows whether the BNO085 was resumed or had to be reset, and when the wand armed. A motion wake has no timer to say when the chip woke, so the time before `app_main` is taken from `--boot-offset` (default 26 ms, measured on timer wakes).
+* **`--watch N`** is for real use on battery: unplug the wand, let it sleep (15 s on the table), pick it up, and repeat. It shows whether the BNO085 was resumed or had to be reset, and when the wand armed. A motion wake has no timer to say when the chip woke, so the time before `app_main` is taken from `--boot-offset` (default 26 ms, measured on timer wakes).
 * **`--csv out.csv`** also writes every cycle to a file.
 * **Wake trace:** after a pickup, a development build also sends the IMU readings of its first 5 s to `wand/<id>/wake_trace`, for [tools/wake_trace.py](../tools/boot_timing.md) to show what the sensor reported while the wand armed. The trace takes ≈ 30 KB of PSRAM, only after a pickup, and frees it once sent; retail builds leave it out ([Hardware Design §7](hardware_design.md#7-wi-fi-only-power-management), "Internal RAM", explains why it must stay out of internal RAM).
 

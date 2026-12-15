@@ -90,7 +90,11 @@ _Static_assert(configTICK_RATE_HZ == 1000, "CONFIG_FREERTOS_HZ must be 1000 Hz f
 #define WAND_BNO_RST_GPIO       static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_RST)
 #define WAND_BNO_WAKE_GPIO      static_cast<gpio_num_t>(CONFIG_WAND_BNO_PIN_WAKE)
 
-#define DEEP_SLEEP_ON_TABLE_MS  45000 // Enter deep sleep after 45 s continuously ON_TABLE
+// Enter deep sleep after 15 s continuously ON_TABLE. In hand the wand never
+// sleeps, and once put down it usually stays down for minutes to hours, so a
+// longer wait buys little. It was 45 s until 2.4.8: the power log showed that
+// wait was ~45 of the ~55 s of a typical pickup (hardware_design.md §7).
+#define DEEP_SLEEP_ON_TABLE_MS  15000
 
 // Low-battery check while awake: two low readings this far apart shut the wand
 // down, so a brief voltage dip under Wi-Fi load is not enough.

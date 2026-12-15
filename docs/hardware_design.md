@@ -420,7 +420,7 @@ Why this part, and not the prototype's MOSFET, is in Section 6.3. Wire it as the
 5. Tune `CONFIG_WAND_LP5813_DC_{RED,GREEN,BLUE}` so the recording white looks white.
 6. Haptics: run the DRV2605L's auto-calibration with the chosen LRA's rated voltage, overdrive clamp and resonance (datasheet "Auto Calibration"), and keep the results it reports for the firmware's driver.
 7. Deep-sleep current with a meter in place of R1 (Mod M0): target ≈ 80–90 µA (BNO086). `FB_EN` must read LOW.
-8. Wake on motion: lay the wand down anywhere for > 45 s, then pick it up; it wakes to `SETTLING` → `IDLE`.
+8. Wake on motion: lay the wand down anywhere for > 15 s, then pick it up; it wakes to `SETTLING` → `IDLE`.
 
 ---
 
@@ -574,7 +574,7 @@ There's no stand or off switch: the wand can be laid down in any position, and t
 
 Target: **≈ 150–170 µA** (prototype after Mods M1/M3), **≈ 80–90 µA** (custom PCB with BNO086).
 
-1. **Trigger:** 45 s of continuous `ON_TABLE` (inference mode only). Firmware flushes queued events and final telemetry, caches BSSID/channel in RTC memory, stops Wi-Fi, then:
+1. **Trigger:** 15 s of continuous `ON_TABLE` (inference mode only). It was 45 s until 2.4.8, and that wait was most of each pickup: the power log showed a typical pickup awake 50–60 s, 45 s of it lying on the table, ≈ 10 mAh a day at 15 pickups. On the final board, asleep at ≈ 0.1 mA, that would be most of the daily drain. In hand the wand never sleeps, and once put down it usually stays down for minutes to hours, so the shorter wait costs little. Firmware flushes queued events and final telemetry, caches BSSID/channel in RTC memory, stops Wi-Fi, then:
    * `led_status_power_off()`: LP5813 PWM 0, `chip_en = 0`, EN LOW (0.1 µA) and held, or `GPIO_PWM` pins LOW and held; OMGS3 WS2812B pins LOW and held.
    * `haptic_power_off()`: gate LOW and held.
    * `battery_fg_prepare_deep_sleep()`: MAX17048 `HIBRT = 0xFFFF` (forced hibernate, 3 µA). `battery_fg_init()` restores `0x8030` on wake.
@@ -630,7 +630,7 @@ Do **M0** first. M1–M3 apply to the **Adafruit breakout prototype**; the custo
 ### M0. Measure Deep-Sleep Current (prerequisite)
 1. USB **disconnected**. Meter in series with the battery: `BAT+` → `A`/`mA` jack → `COM` → `VBAT` (on the custom PCB, lift R1 and clip across its pads).
 2. **Jumper the meter while booting**: boot/Wi-Fi peaks of 100–400 mA blow the µA fuse and brown out through the burden resistance.
-3. Leave the wand still for > 45 s (inference mode) until it sleeps, remove the jumper, read mA → µA.
+3. Leave the wand still for > 15 s (inference mode) until it sleeps, remove the jumper, read mA → µA.
 4. Re-fit the jumper before picking it up.
 
 ### M1. Remove the Adafruit Green `on` LED (≈ 0.3–1.5 mA) — prototype
