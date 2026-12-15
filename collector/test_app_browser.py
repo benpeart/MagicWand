@@ -157,7 +157,7 @@ async def main(answers_wanted: int):
         await page.click("button[type=submit]")
 
         answers, last_cast_prompt, shots, results, undone, case_b = 0, None, 0, 0, False, 0
-        seen_titles = []
+        seen_titles, stars_shot = [], False
         for _ in range(2000):
             await asyncio.sleep(0.15)
             say = " ".join(await page.locator("#screen .say").all_inner_texts())
@@ -182,19 +182,20 @@ async def main(answers_wanted: int):
                     undone = True
                     await page.keyboard.press("u")
                 continue
-            question = buttons[0].startswith(("Yes, a good", "I moved", "Yes, it came"))
+            question = buttons[0].startswith(("Yes, a good", "I moved", "Yes, my spell"))
             if question:
                 await assert_fits(page, buttons[0])
             if question and shots < 6:
                 await page.screenshot(path=str(Path(tempfile.gettempdir()) / f"wand_app_{shots}.png"))
                 shots += 1
-            # Right-handed keys by button: D (1st), S (2nd), A (3rd). "Was that a good X?":
-            # yes, but "I messed it up" on the 2nd and "Not sure" on the 4th.
+            # Right-handed keys by button: D (1st), S (2nd), A (3rd), W (4th). "Was that a good X?":
+            # yes, but "I messed it up" on the 2nd, "It caught me moving into position too"
+            # on the 3rd and "Not sure" on the 4th.
             # "That looked like Y": "the wand got it wrong" (A).
             key = "d"
             if buttons[0].startswith("Yes, a good"):
                 results += 1
-                key = {2: "s", 4: "a"}.get(results, "d")
+                key = {2: "s", 3: "a", 4: "w"}.get(results, "d")
             elif buttons[0].startswith("I moved"):
                 key = "a"
                 # Case B labels every drawing: the spell asked for, the capture, the look-alike
@@ -215,6 +216,12 @@ async def main(answers_wanted: int):
                     await page.wait_for_timeout(150)
             await page.keyboard.press(key)
             answers += 1
+            if buttons[0].startswith("Yes, a good") and key == "d" and not stars_shot and undone:
+                # Stars fly to the counter once the undo window closes (rewards.js)
+                stars_shot = True
+                await page.wait_for_selector(".flying-star", state="attached", timeout=6000)
+                await page.wait_for_timeout(450)
+                await page.screenshot(path=str(Path(tempfile.gettempdir()) / "wand_app_stars.png"))
             if answers >= answers_wanted:
                 break
 
@@ -266,7 +273,7 @@ async def main(answers_wanted: int):
         problems.append("no casts were judged")
     if sims and max(sims) > 0.3:
         problems.append(f"a cast shaped like its spell scored {max(sims)} (expected < 0.3)")
-    for value in ("good", "my_error", "unsure", "wand_error"):
+    for value in ("good", "my_error", "unsure", "wand_error", "with_positioning"):
         if value not in judgements:
             problems.append(f"no '{value}' answer was recorded")
     cases = {e.get("case") for e in judged}

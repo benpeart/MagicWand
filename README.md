@@ -17,16 +17,16 @@ Turn everyday home automation into wizardry. **MagicWand** pairs an **ESP32-S3**
 
 ## Spells
 
-Six spells from *A beginner's guide to wand motions*, chosen because the wand can tell them apart from each other and from everyday handling ([why these six](docs/spell_detection_design.md#8-spell-vocabulary)). More can be added once these work well. The list is defined once, in [collector/static/spells.json](collector/static/spells.json), which the firmware, training and tests all check against.
+Six spells from *A beginner's guide to wand motions*, chosen because the wand can tell them apart from each other and from everyday handling, and because each starts where the wand points when it's ready and goes up or around from there ([why these six](docs/spell_detection_design.md#8-spell-vocabulary)). More can be added once these work well. The list is defined once, in [collector/static/spells.json](collector/static/spells.json), which the firmware, training and tests all check against.
 
 | Class | Spell | Motion | Example Home Assistant Action |
 | :---: | :--- | :--- | :--- |
 | `0` | `negative` | Pickup, positioning moves, walking, fidgeting, doodles | Ignored (no event fired) |
 | `1` | **Expecto Patronum** | Counter-clockwise **circle** | Evening scene |
-| `2` | **Avada Kedavra** | **Lightning bolt** with wide zigzags | All lights off |
+| `2` | **Avada Kedavra** | **Lightning bolt** drawn upward, with wide zigzags | All lights off |
 | `3` | **Arresto Momentum** | Tall **'M'** | Pause media |
-| `4` | **Alohomora** | Clockwise **circle, then a stroke down** through it | Open the blinds (unlocking only behind a condition) |
-| `5` | **Petrificus Totalus** | **Small loop**, then right, then down | Stop the vacuum or fans |
+| `4` | **Alohomora** | Tall **oval**, clockwise, twice round | Open the blinds (unlocking only behind a condition) |
+| `5` | **Petrificus Totalus** | Across to the right, then a long **diagonal** up and back | Stop the vacuum or fans |
 | `6` | **Specialis Revelio** | **Spiral** outward, clockwise | Lights on |
 
 ---

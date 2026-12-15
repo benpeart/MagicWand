@@ -1,10 +1,12 @@
 {
-  "version": 2,
-  "source": "A beginner's guide to wand motions 1 and 2 (docs/), as published, chosen for how well the wand can tell them apart (docs/spell_detection_design.md, Spell Vocabulary). The dot is the start; where the guide leaves the direction open, it is set here. x is the caster's right, z is up, as in the wand's normalized spell (main/gesture_normalize.cpp). Points are joined by straight lines; the app resamples them like the wand does. The order is the model's class order after class 0 (not a spell) and must match GestureType in main/data_types.h.",
+  "version": 3,
+  "source": "A beginner's guide to wand motions 1 and 2 (docs/), chosen for how well the wand can tell them apart (docs/spell_detection_design.md, Spell Vocabulary). The dot is the start; where the guide leaves the direction open, it is set here. x is the caster's right, z is up, as in the wand's normalized spell (main/gesture_normalize.cpp). Points are joined by straight lines; the app resamples them like the wand does. Since version 3 every spell starts where the wand points when it is ready and goes up or around from there, never down first (people can't comfortably cast down from pointing forward, and raising the wand first gets recorded): Avada Kedavra is drawn upward, and Alohomora and Petrificus Totalus have new shapes (the guide's Reparo reversed, and its Stupefy reversed and mirrored). The order is the model's class order after class 0 (not a spell) and must match GestureType in main/data_types.h.",
   "order": ["expecto_patronum", "avada_kedavra", "arresto_momentum", "alohomora", "petrificus_totalus", "specialis_revelio"],
   "retired": {
     "note": "Spells recorded in earlier sessions and dropped because handling motions or other spells look like them. Their casts are kept and used as examples of motions that are not spells.",
-    "spells": ["lumos", "nox", "expelliarmus", "wingardium_leviosa"]
+    "spells": ["lumos", "nox", "expelliarmus", "wingardium_leviosa"],
+    "reshaped_note": "Spells whose shape changed: casts recorded under an older spell list (the session's app.spells version) are the old shape, and are used as examples of motions that are not spells.",
+    "reshaped": {"avada_kedavra": 3, "alohomora": 3, "petrificus_totalus": 3}
   },
   "spells": {
     "expecto_patronum": {
@@ -18,8 +20,8 @@
     },
     "avada_kedavra": {
       "name": "Avada Kedavra",
-      "path": "A lightning bolt from top to bottom, with wide zigzags",
-      "points": [[0.4, 1], [-0.6, 0.15], [0.6, 0.15], [-0.4, -1]]
+      "path": "A lightning bolt from bottom to top, with wide zigzags: up to the right, back across to the left, then up to the right again",
+      "points": [[-0.4, -1], [0.6, 0.15], [-0.6, 0.15], [0.4, 1]]
     },
     "arresto_momentum": {
       "name": "Arresto Momentum",
@@ -28,16 +30,21 @@
     },
     "alohomora": {
       "name": "Alohomora",
-      "path": "A circle clockwise from the top, then straight down through its middle and out the bottom",
-      "points": [[0, 1], [0.259, 0.966], [0.5, 0.866], [0.707, 0.707], [0.866, 0.5], [0.966, 0.259], [1, 0],
-                 [0.966, -0.259], [0.866, -0.5], [0.707, -0.707], [0.5, -0.866], [0.259, -0.966], [0, -1],
-                 [-0.259, -0.966], [-0.5, -0.866], [-0.707, -0.707], [-0.866, -0.5], [-0.966, -0.259], [-1, 0],
-                 [-0.966, 0.259], [-0.866, 0.5], [-0.707, 0.707], [-0.5, 0.866], [-0.259, 0.966], [0, 1], [0, -1.35]]
+      "path": "A tall oval, clockwise, twice round: from the bottom, up the left side, like turning a key",
+      "points": [[0, -1], [-0.148, -0.977], [-0.289, -0.911], [-0.417, -0.803], [-0.527, -0.659], [-0.612, -0.485], [-0.67, -0.289],
+                 [-0.698, -0.08], [-0.694, 0.133], [-0.658, 0.339], [-0.593, 0.53], [-0.502, 0.698], [-0.387, 0.833], [-0.255, 0.931],
+                 [-0.111, 0.987], [0.037, 0.999], [0.184, 0.965], [0.323, 0.887], [0.447, 0.77], [0.551, 0.618], [0.63, 0.437],
+                 [0.68, 0.237], [0.7, 0.027], [0.688, -0.185], [0.645, -0.389], [0.573, -0.575], [0.475, -0.735], [0.355, -0.862],
+                 [0.22, -0.949], [0.074, -0.994], [-0.074, -0.994], [-0.22, -0.949], [-0.355, -0.862], [-0.475, -0.735], [-0.573, -0.575],
+                 [-0.645, -0.389], [-0.688, -0.185], [-0.7, 0.027], [-0.68, 0.237], [-0.63, 0.437], [-0.551, 0.618], [-0.447, 0.77],
+                 [-0.323, 0.887], [-0.184, 0.965], [-0.037, 0.999], [0.111, 0.987], [0.255, 0.931], [0.387, 0.833], [0.502, 0.698],
+                 [0.593, 0.53], [0.658, 0.339], [0.694, 0.133], [0.698, -0.08], [0.67, -0.289], [0.612, -0.485], [0.527, -0.659],
+                 [0.417, -0.803], [0.289, -0.911], [0.148, -0.977], [0, -1]]
     },
     "petrificus_totalus": {
       "name": "Petrificus Totalus",
-      "path": "From the top left: a small loop down and round to the top, then straight across to the right and a short stroke down",
-      "points": [[-0.9, 0.6], [-1, 0.1], [-0.8, -0.3], [-0.4, -0.35], [-0.15, 0], [-0.1, 0.6], [1, 0.6], [1, 0.3]]
+      "path": "From the bottom left: straight across to the right, then a long diagonal up and back to the left",
+      "points": [[-0.9, -0.7], [0.8, -0.7], [-0.5, 1]]
     },
     "specialis_revelio": {
       "name": "Specialis Revelio",

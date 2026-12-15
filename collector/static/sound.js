@@ -31,6 +31,14 @@ const CHIMES = {
   step: () => tone(660, 0, 0.25),
   cast: () => { tone(523, 0, 0.18, "triangle"); tone(784, 0.12, 0.35, "triangle"); },
   point: () => { tone(880, 0, 0.12); tone(1175, 0.08, 0.2); },
+  // Stars (rewards.js): a bright sparkle when earned, a ding as each lands on the
+  // counter (rising, so a bonus climbs), and a short fanfare for a bonus.
+  star: () => { [1319, 1568, 2093].forEach((f, i) => tone(f, i * 0.06, 0.25, "triangle", 0.12)); tone(2637, 0.2, 0.35, "sine", 0.06); },
+  land: (i = 0) => tone(1047 * Math.pow(2, Math.min(i, 12) / 12), 0, 0.18, "sine", 0.1),
+  bonus: () => {
+    [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.1, 0.3, "triangle", 0.14));
+    [1319, 1568].forEach((f) => tone(f, 0.42, 0.6, "triangle", 0.1));
+  },
   oops: () => tone(220, 0, 0.3, "sawtooth", 0.08),
   badge: () => [523, 659, 784, 1047].forEach((f, i) => tone(f, i * 0.12, 0.4, "triangle")),
   // Quiet clicks when the wand starts and stops recording. From the PC, not the
@@ -39,8 +47,8 @@ const CHIMES = {
   tock: () => tone(1200, 0, 0.03, "square", 0.05),
 };
 
-export function chime(name) {
-  (CHIMES[name] || CHIMES.step)();
+export function chime(name, arg) {
+  (CHIMES[name] || CHIMES.step)(arg);
 }
 
 export function setSpeech(on) {

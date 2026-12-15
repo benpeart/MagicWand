@@ -57,12 +57,14 @@ Nothing else is collected. Data stays on the organizer's home server. The admin 
 
 ### 4.2 One spell repetition
 1. **Get ready:** "Pick up the wand and hold it still, pointing forward." The app watches the wand's detector state in the stream and moves on as soon as the wand is armed (with a timeout, and a hint if it never arms).
-2. **Show the spell:** in a guided rep, an animated reference (start dot, the path drawn over ~1.5 s, direction arrows, end marker) plus the spoken spell name and path. In a from-memory rep, just the name.
+2. **Show the spell:** in a guided rep, an animated reference (start dot, the path drawn over ~1.5 s, direction arrows, end marker) plus the spoken spell name and path. In a from-memory rep, just the name. A spell that starts at the bottom of its shape (all but Specialis Revelio, which starts in the centre) adds "Start with the wand pointing forward: that's the bottom of the spell", and the cast prompt repeats it, so nobody lowers the wand first.
 3. **Cast:** a distinct chime and "Cast *Alohomora*!". The app then collects **every** capture until the wand has rested for 1.5 s after the last one (at most 30 s). People often move into position first, and the wand may catch that too. The PC ticks when the wand starts recording and tocks when a capture arrives, so an early trigger is heard at once.
 4. **Judge** (§4.3): the capture that best fits is drawn next to the reference, and the app asks one question. Every drawing is labelled, so the heading (the spell asked for) never reads as the name of another spell's drawing.
 5. If nothing was caught, or the wand turned everything down (too short, too small, or cut off at 3 s), the app says so in plain words ("That was a bit quick for the wand. Try a bigger, smoother cast.") and the rep is tried again. The miss is logged.
 
-A rep counts only when the answer is "good". Otherwise another try follows, up to a few times, after which the app moves on and comes back to the spell later.
+A rep counts only when the answer is "good". Otherwise another try follows, up to a few times, after which the app moves on and comes back to the spell later. After a "moving into position" answer, the next try starts with a tip on where to start the spell.
+
+**Why the start matters (Avada Kedavra, Dec 2026).** The first new participant could rarely cast Avada Kedavra. In their session, of 13 judged casts, 2 were the raise alone and 4 had the raise joined to the bolt; the good ones started pointing roughly forward (10–20° up) and went down to −40° to −50°. Pausing at the top after raising the wand to 66–70° ended the raise as its own capture; and since that is above the aiming cone (65°), the wand didn't arm there, so the bolt itself was missed. Not pausing joined the raise to the bolt. Neither answer on offer fit ("Yes, it came out wrong" / "No, it missed part of it"), so the app now also offers the move into position in cases A and C, and after such an answer coaches people to start where the wand points. And since nobody can comfortably cast down from pointing forward, every spell now starts at the bottom (spell list 3, [spell_detection_design.md §8](spell_detection_design.md#8-spell-vocabulary)).
 
 ### 4.3 Judging a cast
 
@@ -70,9 +72,9 @@ The app compares each usable capture with every spell ([spells.js](../collector/
 
 | Case | When | Question | Answers |
 | --- | --- | --- | --- |
-| **A** | A capture looks most like *X* | "Was that a good *X*?" (with a similarity hint) | Yes, a good *X* · No, I messed it up · Not sure |
+| **A** | A capture looks most like *X* | "Was that a good *X*?" (with a similarity hint) | Yes, a good *X* · No, I messed it up · It caught me moving into position too · Not sure |
 | **B** | None looks like *X*, but one looks like spell *Y* | "You were asked for *X*, but that looked like *Y*. What happened?", with *X*, the capture and *Y* drawn side by side, each labelled | I moved into position first · I cast *Y* by mistake · I cast *X*, the wand got it wrong |
-| **C** | None looks like any spell | The capture is replayed at real speed: "Is that what you did?" | Yes, it came out wrong · No, it missed part of it · Not sure |
+| **C** | None looks like any spell | The capture is replayed at real speed: "Is that what you did?" | Yes, my spell came out like that · No, the wand missed part of my spell · That was me moving into position · Not sure |
 
 In case B no answer is highlighted, because no answer is the usual one. Back-to-back pairs (§5) ask "Were those the two spells you meant?": both good, I messed one up, the wand got one wrong, or not sure.
 
@@ -81,8 +83,9 @@ Each answer has one use:
 | Answer (`value`) | Data use |
 | --- | --- |
 | `good` | Training example of the spell |
-| `my_error` (messed it up, came out wrong) | Kept apart: a failed attempt at the spell, for testing how forgiving the model is |
+| `my_error` (messed it up, came out like that) | Kept apart: a failed attempt at the spell, for testing how forgiving the model is |
 | `positioning` | "Not a spell" example (the capture was the move into position) |
+| `with_positioning` (caught the move into position too) | Detector tuning only: the capture holds the spell with the move into position joined to it |
 | `wrong_spell` | Training example of *Y* (`cast_spell`); the rep doesn't count |
 | `wand_error` (the wand got it wrong, missed part of it) | Detector tuning only |
 | `unsure`, or flagged `review` | Review queue: not used until the organizer checks it |
@@ -136,15 +139,15 @@ Detector misses, false triggers, positioning moves and failed attempts are not s
 
 ## 6. Spell References
 
-The six spells, chosen for how well the wand can tell them apart ([spell_detection_design.md §8](spell_detection_design.md#8-spell-vocabulary)), as published in *A beginner's guide to wand motions* (`docs/A beginner's guide to wand motions 1.png` and `2.png`). The dot marks the start and the arrow the end. Where the guide leaves the direction open, the list sets it. The same shape applies for either hand.
+The six spells, chosen for how well the wand can tell them apart ([spell_detection_design.md §8](spell_detection_design.md#8-spell-vocabulary)), from *A beginner's guide to wand motions* (`docs/A beginner's guide to wand motions 1.png` and `2.png`). Every spell starts where the wand points when it's ready and goes up or around from there; three shapes were changed for that (spell list 3). The dot marks the start and the arrow the end. Where the guide leaves the direction open, the list sets it. The same shape applies for either hand.
 
 | Spell | Path |
 | --- | --- |
 | Expecto Patronum | Counter-clockwise circle from the bottom right, overlapping a little at the end |
-| Avada Kedavra | Lightning bolt from top to bottom, with **wide** zigzags |
+| Avada Kedavra | Lightning bolt from bottom to top, with **wide** zigzags |
 | Arresto Momentum | Tall "M", left to right, starting bottom left |
-| Alohomora | Clockwise circle from the top, then straight down through its middle and out the bottom |
-| Petrificus Totalus | From the top left: a small loop down and round to the top, then straight across to the right and a short stroke down |
+| Alohomora | Tall oval, clockwise, twice round: from the bottom, up the left side, like turning a key |
+| Petrificus Totalus | From the bottom left: straight across to the right, then a long diagonal up and back to the left |
 | Specialis Revelio | Spiral from the centre outward, clockwise, two turns |
 
 The one list is [collector/static/spells.json](../collector/static/spells.json): each spell's name, path and points, and the class order. The firmware's `GestureType` ([main/data_types.h](../main/data_types.h)), the training script ([training/spells.py](../training/spells.py)) and a host test all check against it. Spells recorded earlier and since retired (Lumos, Nox, Expelliarmus, Wingardium Leviosa) are listed there too; their casts are used as "not a spell" examples.
@@ -153,7 +156,8 @@ The reference animations are drawn by our own code from the points, run through 
 
 ## 7. Gamification
 
-* **House points** for effort, never for answering "Good": a point per answered attempt, bonuses for finishing a spell or a block and for coming back for the next session. Rewarding "Good" would tempt people to call every cast good and corrupt the labels. There are no speed rewards and no leaderboard, which would push people to rush.
+* **House points** (stars) for effort, never for answering "Good": a point per answered attempt, bonuses for finishing a spell or a block and for coming back for the next session. Rewarding "Good" would tempt people to call every cast good and corrupt the labels, so the praise is the same for every answer too. There are no speed rewards and no leaderboard, which would push people to rush.
+* **Seeing the stars arrive** ([rewards.js](../collector/static/rewards.js)). The first new participant didn't notice they were earning stars, so each star now pops up big ("+1 star" with a word of praise), flies to the total in the top bar with a sparkle chime, and the total counts up, glows and sparkles as each lands. Bonuses (5 or more) send a stream of stars with a fanfare. The total is a large gold counter. With reduced motion set in the system, only the pop-up and the glow show.
 * **Learning a spell:** a few good casts from memory earn that spell's badge with a sound effect and a short animation.
 * **Graduation:** a certificate when the curriculum is complete.
 * **Later:** once a first model exists, the app shows what the wand thought ("Alohomora, 92 %"). People "learn" spells by getting them recognized, then graduate to new spells, which is still data collection.
@@ -205,9 +209,9 @@ Stream and event files are append-only. A crash loses at most the last second.
 
 1. **Training set:**
    * **Positives:** captures judged `good` in spell steps, labelled with the spell, and `wrong_spell` captures, labelled with the spell actually cast.
-   * **Negatives:** every capture in handling, pointing, not-a-spell and stillness steps; `positioning` captures and the other captures of a cast (`others`); and casts of retired spells.
+   * **Negatives:** every capture in handling, pointing, not-a-spell and stillness steps; `positioning` captures and the other captures of a cast (`others`); casts of retired spells; and casts of a reshaped spell recorded under an older spell list (`retired.reshaped` in spells.json, against the session's `app.spells` version: Avada Kedavra, Alohomora and Petrificus Totalus before list 3).
    * **Kept apart:** `my_error` attempts are labelled as failed attempts at their spell, for measuring how forgiving the model is. They are never trained as negatives, which would teach the model to refuse sloppy but intended casts.
-   * **For the detector only:** `wand_error` and `wand_rejected` captures mark mistimed detections. The person's real attempt is in the stream around them, so they go to detector tuning (item 2), not to training.
+   * **For the detector only:** `wand_error`, `with_positioning` and `wand_rejected` captures mark mistimed detections. The person's real attempt is in the stream around them, so they go to detector tuning (item 2), not to training.
    * **Left out until reviewed:** judgements flagged `review`, and any judgement followed by `judgement_undo`.
 
    Cast boundaries come from the wand's capture, or from the Python detector replaying the stream with the current settings. Features come from the PC normalizer. Output: the format [training_script.py](../training/training_script.py) reads.

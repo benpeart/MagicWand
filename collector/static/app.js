@@ -7,6 +7,7 @@
 import { loadSpells, recentre, pathDistance, similarityHint, drawPath, animatePath } from "./spells.js";
 import * as C from "./curriculum.js";
 import { unlockAudio, chime, say, setSpeech, speechOn } from "./sound.js";
+import { celebrate, showTotal } from "./rewards.js";
 
 const APP_VERSION = 1;
 const SESSION_SUGGEST_MIN = 15;
@@ -214,7 +215,7 @@ async function saveProgress() {
   }
 }
 
-// ---- banner, toast, header ----------------------------------------------------
+// ---- banner, stars, header ----------------------------------------------------
 
 function banner(text) {
   $("banner").textContent = text || "";
@@ -229,26 +230,35 @@ function wandBanner() {
   else banner(null);
 }
 
-let toastTimer = null;
-function toast(text) {
-  $("toast").textContent = text;
-  $("toast").hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => ($("toast").hidden = true), 1600);
-}
+// Words of praise shown under "+1 star", by why the stars were earned. The
+// same for every answer: praising "good" more would tempt people to call every
+// cast good (docs/data_collection.md §7).
+const PRAISE = {
+  attempt: ["Thanks! Every try teaches the wand.", "That helps the wand learn.", "Honest answers help most!", "Keep it up!",
+    "Great effort!", "Wonderful wandwork!"],
+  still: ["Rock steady!", "Nice and still!"],
+  task: ["Thank you!", "Nicely done!", "That helps too!"],
+  "came back": ["Welcome back!"],
+  graduated: ["You graduated!"],
+};
+const pick = (list) => list[Math.floor(Math.random() * list.length)];
 
-function addPoints(n, why) {
+// Adds stars (saved with the person) and celebrates them: they fly to the counter.
+function addPoints(n, why, praise = null) {
   S.points += n;
-  $("points").textContent = `⭐ ${S.points}`;
-  toast(`+${n} ⭐`);
-  chime("point");
   log("reward", { points: n, why, total: S.points });
+  let sub = praise || (PRAISE[why] ? pick(PRAISE[why]) : null);
+  if (!sub && why.startsWith("finished ")) {
+    const what = why.slice(9);
+    sub = S.spells.spells[what] ? `You finished ${S.spells.spells[what].name}!` : "You finished a whole lesson!";
+  }
+  celebrate(n, S.points, { sub });
 }
 
 function updateHeader() {
   $("who").textContent = S.person ? S.person.name : "Magic Wand Academy";
   $("points").hidden = !S.person;
-  $("points").textContent = `⭐ ${S.points}`;
+  showTotal(S.points);
   $("menu-btn").hidden = !S.sessionId;
 }
 
@@ -434,10 +444,14 @@ function chooseCase(x, comps) {
 }
 
 // The questions, with their answers. Each answer is the label the cast gets.
+// A and C also offer the move into position: people may raise or lower the wand
+// to where they think the spell starts, and the wand catches that move on its
+// own (C) or joined to the spell (A).
 function question(kase, X, Y) {
   if (kase === "A") return [`Was that a good ${X.name}?`, [
     { id: "good", label: `Yes, a good ${X.name}` },
     { id: "my_error", label: "No, I messed it up" },
+    { id: "with_positioning", label: "It caught me moving into position too", cls: "" },
     { id: "unsure", label: "Not sure", cls: "" },
   ]];
   if (kase === "B") return [`You were asked for ${X.name}, but that looked like ${Y.name}. What happened?`, [
@@ -446,10 +460,28 @@ function question(kase, X, Y) {
     { id: "wand_error", label: `I cast ${X.name}, the wand got it wrong` },
   ]];
   return ["Is that what you did?", [
-    { id: "my_error", label: "Yes, it came out wrong" },
-    { id: "wand_error", label: "No, it missed part of it" },
+    { id: "my_error", label: "Yes, my spell came out like that" },
+    { id: "wand_error", label: "No, the wand missed part of my spell" },
+    { id: "positioning", label: "That was me moving into position", cls: "" },
     { id: "unsure", label: "Not sure", cls: "" },
   ]];
+}
+
+// Where a spell starts, for spells that start at the top or bottom of their shape.
+// Since spell list 3 every spell starts at the bottom or the centre, where the
+// wand points when it's ready: casting down from pointing forward is awkward, and
+// people raised the wand to the top first. The wand recorded that raise: paused
+// at the top, on its own, and the wand wouldn't arm up there (above the aiming
+// cone), so the spell was missed; not paused, joined to the spell.
+function startEnd(sp) {
+  const y = sp.points[0][1];
+  return y > 0.5 ? "top" : y < -0.5 ? "bottom" : null;
+}
+function startTip(sp) {
+  const end = startEnd(sp);
+  if (!end) return "Start the spell right where the wand points when the light is green. No need to move it into position first.";
+  return `${sp.name} starts at the ${end}, but don't ${end === "top" ? "raise" : "lower"} the wand first. ` +
+    `Start with it pointing forward, where the light turns green: that's the ${end} of the spell. Then draw ${end === "top" ? "down" : "up"} from there.`;
 }
 
 // Answers to check by hand before training: "not sure", and answers the
@@ -511,6 +543,8 @@ async function noCast(title, task, attempt, res) {
 async function spellRep(task) {
   const sp = spellOf(task.spell);
   const kind = task.kind; // guided | memory | free
+  const end = startEnd(sp);
+  let coach = null; // After a move into position was caught: how to start instead
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     const title = h("h1", { class: "title" }, sp.name);
     const ref = canvas("big");
@@ -526,16 +560,23 @@ async function spellRep(task) {
       await waitArmed(null, hint);
     }
     // 2. Show the spell
+    const startWords = end ? ` Start with the wand pointing forward: that's the ${end} of the spell.` : "";
     if (kind === "guided") {
-      const words = attempt === 1 ? `This is ${sp.name}. ${sp.path}. Watch.` : `Watch ${sp.name} again.`;
+      // No "Watch." at the end: the animation has played long before it is read or spoken.
+      const words = attempt === 1 ? `This is ${sp.name}. ${sp.path}.${startWords}` : `${sp.name} again.`;
       await Promise.all([prompt(say1, words), animatePath(ref, sp.norm, 1600, 2)]);
     } else if (kind === "memory") {
       await prompt(say1, `${sp.name}, from memory.`);
     }
+    if (coach) {
+      await prompt(say1, coach);
+      await pause(600);
+    }
     // 3. Cast
     chime("cast");
     prompt(say1, `Cast ${sp.name}!`);
-    hint.textContent = "Hold still when you finish.";
+    hint.textContent = end ? `Start pointing forward (the ${end} of the spell), and hold still when you finish.`
+      : "Hold still when you finish.";
     log("step", { phase: "cast", task: task.id, attempt });
     const res = await collectCasts();
     const comps = res.caps.filter(usable).map(compare);
@@ -577,6 +618,7 @@ async function spellRep(task) {
       review: needsReview(kase, v, distX, others),
     }));
     if (value === "good") return "good";
+    if (value === "positioning" || value === "with_positioning") coach = startTip(sp);
   }
   return "gave_up";
 }
@@ -832,7 +874,9 @@ async function tutorial() {
   const undo = S.person.hand === "right" ? "U" : "Backspace";
   const cards = [
     ["🪄", "Hold the wand like a long pen, pointing forward, away from you."],
-    ["✨", "Cast big, smooth spells. The wand sees the path its tip draws in the air."],
+    ["✨", "Cast big, smooth spells. The wand sees the path its tip draws in the air. " +
+      "Start each spell right where the wand points when the light turns green, even a spell that starts at the top or bottom of its shape: " +
+      "if you move the wand into position first, the wand records that move too."],
     ["💡", "Watch the light on the wand. Yellow means wait: hold it still, pointing forward. Green means ready: cast your spell. " +
       "It turns white while it records, and this computer clicks when it starts and stops. " +
       "Hold still when you finish: a green flash means the wand caught it, and red blinks mean try again. " +
@@ -842,7 +886,7 @@ async function tutorial() {
     ["🤔", "After each cast you'll see what the wand saw, and we'll ask what you did. " +
       "If it looks like the spell, tell us if it was a good one. " +
       "If it looks like a different spell, tell us what happened: maybe you moved the wand into position first, or cast the other spell by mistake. " +
-      "If it doesn't look like any spell, tell us if that's what you did. \"Not sure\" is always a fine answer."],
+      "If it doesn't look like any spell, tell us if that's what you did, or if it was just you moving the wand into position. \"Not sure\" is always a fine answer."],
     ["↩️", `Pressed the wrong answer? Right after you answer, "Saved ✓ Undo" shows for a moment: press it, or ${undo}, to answer again.`],
     ["⭐", "Every try earns a star. There are no wrong answers: telling us honestly what went wrong helps just as much as a good cast."],
   ];

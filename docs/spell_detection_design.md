@@ -227,24 +227,26 @@ The spells were chosen for how well the wand can tell them apart, from each othe
 - **No straight strokes,** and no shape that is half a straight stroke: they look like positioning moves.
 - **No spell that is another spell reversed, mirrored or a piece of it.**
 - **At most one spell from each family** of shapes (circles, triangles, waves, arches).
+- **Start where the wand points when it's ready, and go up or around from there, never down first** (spell list 3, Dec 2026). Held pointing forward, you can't comfortably cast down, so people raised the wand to the top of a spell first, and the wand recorded the raise. In the first new participant's session, 6 of 13 Avada Kedavra casts went wrong that way: paused at the top, the raise was caught on its own, and the wand wouldn't arm up there (66–70°, above the 65° aiming cone), so the bolt was missed; not paused, the raise joined the bolt. Telling the raise apart from a spell's first stroke is out of reach for the detector, so the spells were changed instead. A spell that starts at the bottom must not begin with a straight upward stroke, which is exactly what a raise looks like. Ending high is fine: the wand doesn't arm above the cone, so bringing it back down isn't caught.
 
 | Spell | Shape | Closest recorded non-spell motion | Most like |
 | :--- | :--- | ---: | :--- |
-| Expecto Patronum | Counter-clockwise circle | 0.53 | Alohomora reversed, 0.52 |
-| Avada Kedavra | Lightning bolt with **wide** zigzags | 0.39 | Petrificus Totalus looks like its middle half, 0.53 |
-| Arresto Momentum | Tall M | 0.21 | Looks like the second half of Petrificus Totalus, 0.48 |
-| Alohomora | Clockwise circle, then a stroke down through it | 0.66 | Looks like the last ⅔ of Specialis Revelio, 0.41 |
-| Petrificus Totalus | Small loop, then right, then down | 0.37 | Its second half looks like Arresto Momentum, 0.48 |
-| Specialis Revelio | Spiral outward, clockwise | 0.71 | Its last ⅔ looks like Alohomora, 0.41 |
+| Expecto Patronum | Counter-clockwise circle from the bottom | 0.21 | Specialis Revelio mirrored, 0.61 |
+| Avada Kedavra | Lightning bolt drawn **upward**, with **wide** zigzags | 0.37 | Petrificus Totalus, 0.55 |
+| Arresto Momentum | Tall M from the bottom left | 0.21 | Alohomora, 0.57 |
+| Alohomora | Tall oval from the bottom, clockwise, twice round (the guide's Reparo, reversed) | 0.44 | Specialis Revelio looks like its first ⅔, 0.40 |
+| Petrificus Totalus | Across to the right, then a long diagonal up and back to the left (the guide's Stupefy, reversed and mirrored) | 0.32 | Avada Kedavra, 0.55 |
+| Specialis Revelio | Spiral outward from the centre, clockwise | 0.57 | Looks like the first ⅔ of Alohomora, 0.40 |
 
-The distances come from [spell_vocabulary.py](../tools/spell_vocabulary.md) run on the two sessions in §4. 0 is the same path. Good casts sat 0.02–0.56 from their own spell, so two shapes closer than about 0.4 risk being confused. The list itself, with each shape's points and the class order, is [collector/static/spells.json](../collector/static/spells.json); the firmware, training and tests all check against it.
+The distances come from [spell_vocabulary.py](../tools/spell_vocabulary.md) run on the sessions recorded up to Dec 2026 (183 motions that weren't casts of the spell). 0 is the same path. The new shapes were chosen by screening every guide shape forwards, reversed, mirrored, and reversed and mirrored, keeping those that dip no more than 15 % of their height below their start and don't begin with a straight upward stroke, then taking the set furthest apart: its closest pair is 0.50, against 0.51 for the spells it replaced. Good casts sat 0.02–0.56 from their own spell, so two shapes closer than about 0.4 risk being confused. The list itself, with each shape's points and the class order, is [collector/static/spells.json](../collector/static/spells.json); the firmware, training and tests all check against it.
 
 **What to watch:**
 - **Arresto Momentum** had 3 recorded handling motions within 0.3, the nearest at 0.21. It is the first spell to replace if it misfires.
-- **Avada Kedavra** must be drawn wide, as in the guide's own picture. Drawn narrow, 11 handling motions came within 0.3.
-- **Alohomora and Specialis Revelio** share a clockwise circle (0.41 as a piece). Watch their confusion once real casts exist.
+- **Avada Kedavra** must be drawn wide, as in the guide's own picture. Drawn upward, none of the recorded motions comes within 0.3, but 19 come within 0.45: watch it for false spells.
+- **Alohomora and Specialis Revelio** both turn clockwise (0.40 as a piece). Watch their confusion once real casts exist.
+- **Specialis Revelio** breaks the start-at-the-bottom rule a little: it starts in the centre, so its outer turn dips about half its height below the start. It is kept because it is the most distinct shape there is.
 - **Rough shapes:** the guide shapes were transcribed by eye, and real casts land further from clean drawings than the drawings suggest. Before family and friends record, run a short pilot (each spell about five times, by two or three people) and rerun the screen.
-- **Retired:** Lumos and Nox (straight strokes), Wingardium Leviosa (real casts landed 0.21 from Arresto Momentum), and Expelliarmus (it looks like the end of Alohomora). Their recorded casts are kept as "not a spell" examples. Some spells with a great Home Assistant fit, such as Silencio for mute or Ascendio for blinds, failed the straight-stroke rule.
+- **Retired:** Lumos and Nox (straight strokes), Wingardium Leviosa (real casts landed 0.21 from Arresto Momentum), and Expelliarmus (it looked like the end of the old Alohomora). Their recorded casts are kept as "not a spell" examples. Some spells with a great Home Assistant fit, such as Silencio for mute or Ascendio for blinds, failed the straight-stroke rule.
 
 Six spells are a start. Add more only once these work well, and screen any new shape with the same tool first; [tools/spell_candidates.json](../tools/spell_candidates.json) holds 25 more guide shapes.
 

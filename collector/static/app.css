@@ -4,7 +4,22 @@ body.app { display: flex; flex-direction: column; min-height: 100vh; }
   background: var(--panel); border-bottom: 1px solid var(--line); gap: 0.5rem; }
 .bar-right { display: flex; gap: 0.5rem; align-items: center; }
 button.small { min-height: 2.4rem; padding: 0.3rem 0.8rem; font-size: 0.95rem; }
-.points { font-size: 1.3rem; font-weight: 700; color: var(--accent); }
+/* The star total: big and gold, so stars landing on it are noticed (rewards.js). */
+.points { display: inline-flex; align-items: center; gap: 0.35rem; padding: 0.25rem 0.95rem 0.25rem 0.6rem;
+  border-radius: 999px; background: linear-gradient(180deg, #3a2f12, #2a2210); border: 2px solid var(--accent);
+  color: var(--accent); box-shadow: 0 0 12px #e8b84a55; }
+.points-star { font-size: 1.7rem; line-height: 1; }
+.points b { font-size: 1.9rem; line-height: 1; font-variant-numeric: tabular-nums; min-width: 1.2ch; text-align: right; }
+.points small { font-size: 0.95rem; opacity: 0.85; }
+.flying-star { position: fixed; z-index: 40; font-size: 2.6rem; pointer-events: none; filter: drop-shadow(0 0 8px #ffd76a); }
+.spark { position: fixed; z-index: 41; width: 9px; height: 9px; border-radius: 50%; pointer-events: none;
+  background: radial-gradient(circle, #fff8d0, #ffd76a 60%, transparent 70%); }
+.star-burst { position: fixed; left: 50%; top: 42%; z-index: 39; pointer-events: none; text-align: center;
+  padding: 0.8rem 1.6rem; border-radius: 20px; background: #1b1606e6; border: 2px solid var(--accent);
+  box-shadow: 0 0 40px #e8b84a88; }
+.star-burst-n { font-size: clamp(2.2rem, 6vw, 3.4rem); font-weight: 800; color: var(--accent); }
+.star-burst-sub { font-size: clamp(1.1rem, 2.6vw, 1.5rem); color: #fff3d0; margin-top: 0.2rem; }
+.star-burst.big .star-burst-n { font-size: clamp(3rem, 9vw, 5rem); }
 .banner { background: #4a2330; color: #ffd9d9; padding: 0.6rem 1rem; text-align: center; font-size: 1.1rem; }
 /* The whole window, not style.css's centred 960 px column: fitDrawings() measures its width. */
 .screen { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center;
@@ -36,8 +51,6 @@ canvas.icon-c { width: 7rem; height: 7rem; }
 .progress > div { height: 100%; background: linear-gradient(90deg, var(--good), var(--accent)); }
 .badges { display: flex; gap: 0.5rem; flex-wrap: wrap; justify-content: center; }
 .badge-spell { padding: 0.35rem 0.8rem; border-radius: 999px; border: 1px solid var(--accent); color: var(--accent); }
-.toast { position: fixed; top: 4.5rem; left: 50%; transform: translateX(-50%); background: var(--accent); color: #1b1606;
-  padding: 0.6rem 1.3rem; border-radius: 999px; font-size: 1.3rem; font-weight: 700; z-index: 20; }
 .overlay { position: fixed; inset: 0; background: rgba(8, 6, 16, 0.75); display: flex; align-items: center; justify-content: center; z-index: 30; }
 .menu { display: flex; flex-direction: column; gap: 0.7rem; min-width: 18rem; text-align: center; }
 .menu button { font-size: 1.25rem; min-height: 3.6rem; }
