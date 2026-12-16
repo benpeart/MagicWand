@@ -157,7 +157,7 @@ async def main(answers_wanted: int):
         await page.click("button[type=submit]")
 
         answers, last_cast_prompt, shots, results, undone, case_b = 0, None, 0, 0, False, 0
-        seen_titles, stars_shot = [], False
+        seen_titles, stars_shot, pair_shot = [], False, False
         for _ in range(2000):
             await asyncio.sleep(0.15)
             say = " ".join(await page.locator("#screen .say").all_inner_texts())
@@ -185,6 +185,19 @@ async def main(answers_wanted: int):
             question = buttons[0].startswith(("Yes, a good", "I moved", "Yes, my spell"))
             if question:
                 await assert_fits(page, buttons[0])
+            if buttons[0].startswith("Yes, both good") and not pair_shot:
+                # Two in a row: both spells drawn above what the wand saw of each
+                pair_shot = True
+                captions = await page.locator("figcaption").all_inner_texts()
+                spells = sorted(c for c in captions if c != "What the wand saw")
+                assert len(captions) == 4 and spells[0].startswith("1. ") and spells[1].startswith("2. "), captions
+                for w, ht in ((1280, 800), (420, 860), (1280, 620)):
+                    await page.set_viewport_size({"width": w, "height": ht})
+                    await page.wait_for_timeout(150)
+                    print(f"pair at {w}x{ht}: drawings {await assert_fits(page, f'pair at {w}x{ht}'):.0f} px")
+                    await page.screenshot(path=str(Path(tempfile.gettempdir()) / f"wand_app_pair_{w}x{ht}.png"))
+                await page.set_viewport_size({"width": 1280, "height": 800})
+                await page.wait_for_timeout(150)
             if question and shots < 6:
                 await page.screenshot(path=str(Path(tempfile.gettempdir()) / f"wand_app_{shots}.png"))
                 shots += 1

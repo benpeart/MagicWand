@@ -76,7 +76,7 @@ The app compares each usable capture with every spell ([spells.js](../collector/
 | **B** | None looks like *X*, but one looks like spell *Y* | "You were asked for *X*, but that looked like *Y*. What happened?", with *X*, the capture and *Y* drawn side by side, each labelled | I moved into position first · I cast *Y* by mistake · I cast *X*, the wand got it wrong |
 | **C** | None looks like any spell | The capture is replayed at real speed: "Is that what you did?" | Yes, my spell came out like that · No, the wand missed part of my spell · That was me moving into position · Not sure |
 
-In case B no answer is highlighted, because no answer is the usual one. Back-to-back pairs (§5) ask "Were those the two spells you meant?": both good, I messed one up, the wand got one wrong, or not sure.
+In case B no answer is highlighted, because no answer is the usual one. Back-to-back pairs (§5) show each spell next to what the wand saw of it (all four in a row on a wide screen, the spells above their casts on a narrow one), and ask "Were those the two spells you meant?": both good, I messed one up, the wand got one wrong, or not sure.
 
 Each answer has one use:
 

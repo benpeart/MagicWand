@@ -655,10 +655,21 @@ async function pairRep(task) {
     const first = minBy(comps.slice(0, -1), (c) => c.dist(a));
     const second = minBy(comps.slice(comps.indexOf(first) + 1), (c) => c.dist(b));
     const others = comps.filter((c) => c !== first && c !== second);
-    const c1 = canvas("mid"), c2 = canvas("mid");
-    show(title,
-      h("div", { class: "pair" }, h("figure", {}, c1, h("figcaption", {}, A.name)), h("figure", {}, c2, h("figcaption", {}, B.name))),
-      h("p", { class: "say" }, "Were those the two spells you meant?"));
+    // Each spell next to what the wand saw of it, so each cast can be checked
+    // against its spell: on a wide screen all four in a row; otherwise the two
+    // spells on top and what the wand saw of each below, in the same columns.
+    const r1 = canvas("mid"), r2 = canvas("mid"), c1 = canvas("mid"), c2 = canvas("mid");
+    const fig = (c, text) => h("figure", {}, c, h("figcaption", {}, text));
+    const saw = "What the wand saw";
+    const drawings = innerWidth >= innerHeight * 1.3
+      ? [h("div", { class: "pair pair-wide" },
+          h("div", { class: "pair-group" }, fig(r1, `1. ${A.name}`), fig(c1, saw)),
+          h("div", { class: "pair-group" }, fig(r2, `2. ${B.name}`), fig(c2, saw)))]
+      : [h("div", { class: "pair" }, fig(r1, `1. ${A.name}`), fig(r2, `2. ${B.name}`)),
+        h("div", { class: "pair" }, fig(c1, saw), fig(c2, saw))];
+    show(title, ...drawings, h("p", { class: "say" }, "Were those the two spells you meant?"));
+    drawPath(r1, A.norm);
+    drawPath(r2, B.norm);
     drawPath(c1, first.mine);
     drawPath(c2, second.mine);
     const dists = [first.dist(a), second.dist(b)];

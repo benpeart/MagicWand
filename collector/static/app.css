@@ -31,6 +31,10 @@ button.small { min-height: 2.4rem; padding: 0.3rem 0.8rem; font-size: 0.95rem; }
 /* Drawings to compare stay side by side; app.js fitDrawings() sizes them to fit the window. */
 .pair, .compare { display: flex; gap: 1.2rem; flex-wrap: nowrap; justify-content: center; align-items: center; }
 .compare figure, .pair figure { margin: 0; }
+/* Two in a row on a wide screen: [spell 1, what the wand saw] [spell 2, what the wand saw].
+   app.js fitDrawings() counts the wider gap between the groups for every gap, so it errs small. */
+.pair.pair-wide { gap: 2.4rem; }
+.pair-group { display: flex; gap: 1.2rem; align-items: center; }
 .compare figcaption, .pair figcaption { color: var(--muted); margin-top: 0.3rem; font-size: 1.1rem; }
 canvas.big { width: min(70vw, 52vh); height: min(70vw, 52vh); }
 canvas.mid { width: min(42vw, 38vh); height: min(42vw, 38vh); }
