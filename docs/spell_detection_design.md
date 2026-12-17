@@ -1,6 +1,6 @@
 # Spell Detection — Design Note
 
-Status: **2026-12-11.** The decisions here are in the code: a detector that proposes captures, six spells chosen to be told apart (§8), and film-style feedback (§9). Rules 1 and 2 for positioning moves (§7) are built; rules 3 and 4 and the multi-proposal classifier in §6 are not, and **no classifier has been trained yet**. Revisit once the classifier is trained and the offline evaluation (§10) exists.
+Status: **2026-12-16.** The decisions here are in the code: a detector that proposes captures, six spells chosen to be told apart and, since spell list 3, all started from where the wand points (§8), and film-style feedback (§9). Rules 1 and 2 for positioning moves (§7) are built; rules 3 and 4 and the multi-proposal classifier in §6 are not, and **no classifier has been trained yet**. Revisit once the classifier is trained and the offline evaluation (§10) exists.
 
 Contents:
 1. [The Question](#1-the-question)

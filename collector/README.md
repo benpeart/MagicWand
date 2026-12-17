@@ -73,7 +73,8 @@ Save; the wand restarts. From then on, whenever the wand is awake it connects to
 * **Update:** `.\tools\deploy_collector.ps1 -Restart` from the dev PC (sessions in progress are ended and saved). `~/docker/update.sh magicwand` also rebuilds and restarts it.
 * **Get the data:** *Download all data (zip)* on the admin page, or copy it from the server into `data/sessions/` (which git ignores): `scp -r ben@MediaCenter:docker/magicwand/data/sessions data/`.
 * **Back up** `~/docker/magicwand/data`. It is the only copy of every recording and of the power log.
-* **Logs:** `docker logs magicwand` shows connections, sign-ins and sessions.
+* **Logs:** `docker logs magicwand` shows connections, sign-ins and sessions, and a warning when the wand runs short of internal RAM ([data_collection.md §8](../docs/data_collection.md#8-admin-page)).
+* **Pages:** `/` is the participant app, `/admin` the admin page, and `/console` a bare session screen for the organizer (start a session, watch the wand live, mark the recording).
 * **Power log:** a second container, `magicwand-power-log`, collects the wand's battery records from the MQTT broker on the same machine into `data/power_log.csv`, around the clock ([power log](../tools/power_log.md)). It runs `tools/power_log.py` from the same image (the deploy script copies it in). `docker logs magicwand-power-log` shows each batch. Settings, all optional, in `.env`: `POWER_LOG_BROKER` (default: this machine), `POWER_LOG_DEVICE` (default `magic_wand_001`) and `POWER_LOG_TZ` (default `America/New_York`, the time zone for the CSV's wall times).
 
 ## 5. Other Proxies
@@ -93,7 +94,7 @@ $env:COLLECTOR_SECURE_COOKIE="0"; $env:COLLECTOR_PORT="5000"
 
 Point the wand at `ws://<PC IP>:5000/wand` (plain `ws://` is for the local network only). The server reads `collector/.env` too. Data goes to `collector/data/` unless `COLLECTOR_DATA` says otherwise.
 
-Tests: `.\.venv\Scripts\python collector\test_collector.py`.
+Tests: `.\.venv\Scripts\python collector\test_collector.py` (the server) and `collector\test_app_browser.py` (the participant app in headless Edge, with a simulated wand); see [Build & Test §1](../docs/build_and_test.md#data-collection-server-tests). Run both before deploying.
 
 | File | What it does |
 | --- | --- |
@@ -102,4 +103,13 @@ Tests: `.\.venv\Scripts\python collector\test_collector.py`.
 | `hub.py` | Connected wands, sessions, the stream lease, what goes into each session |
 | `store.py` | People and session files ([layout](../docs/data_collection.md#9-session-data)) |
 | `../tools/deploy_collector.ps1` | Copies the code to the server (never `.env` or `data/`), with the repository version |
-| `static/` | The participant app, the admin page, the sign-in page |
+| `static/` | The pages below, and `spells.json`, the spell list |
+| `static/index.html`, `app.js`, `app.css` | The participant app ([design](../docs/data_collection.md#4-the-participant-experience)) |
+| `static/curriculum.js` | The tasks each person does, and what comes next |
+| `static/spells.js` | Spell drawings and `pathDistance`, which judges what a capture looks like |
+| `static/rewards.js`, `sound.js` | Stars flying to the counter; chimes and spoken prompts |
+| `static/admin.html`, `admin.js` | The admin page |
+| `static/console.html`, `console.js` | The organizer's console |
+| `static/login.html`, `login.js` | Sign-in |
+| `static/style.css` | The look shared by every page |
+| `test_collector.py`, `test_app_browser.py` | Tests (above) |

@@ -260,7 +260,7 @@ The wand sleeps most of the time, so diagnostics are published as **one retained
 | System | Uptime, boot count, last reset reason (incl. supervisor reboots, brownout, watchdog) | Spots crashes and brownouts on a worn battery |
 | System | Last crash: exception, task, address, backtrace, build (from the saved core dump) | Says what crashed on a sealed wand |
 | System | Wakes from deep sleep (count) | Shows how often the wand is picked up |
-| System | Minimum free heap | Catches leaks before they crash |
+| System | Minimum free heap | Catches leaks before they crash. It counts PSRAM too, so it can look healthy while internal RAM runs out; the collector's low-memory warning watches internal RAM ([data_collection.md §8](data_collection.md#8-admin-page)) |
 | IMU | Sensor state (`starting` / `ok` / `stalled` / `not_found`), report timeouts, rotation-vector accuracy (0–3) | A missing or miswired BNO085, mechanical shock, or calibration drift |
 | Spells | Cast / rejected counts (persisted) | Recognition quality over time |
 | LED | LED driver OK / fault | Missing LP5813 or a config error |
@@ -314,6 +314,8 @@ Values are stored in NVS (`wand_cfg`); an absent key means "use the default". Ea
 | IMU calibration prompt (`cal_prompt`) | `WAND_IMU_CAL_PROMPT` = on | On / off |
 | Training capture server / port (`cap_host`, `cap_port`) | `WAND_CAPTURE_HOST` = `192.168.1.198`, `WAND_CAPTURE_PORT` = 5000 | Host name or IPv4; 1–65535 |
 | Web access on USB power (`web_usb`) | `WAND_WEB_ON_USB` = on | On / off; settings page and firmware upload on the home network (port 80, portal password) while on USB power; see [Firmware Updates](ota_updates.md) |
+| Data collection server (`col_url`), development builds only (`WAND_COLLECTOR`) | `WAND_COLLECTOR_URL` = empty (captures go to the training capture server) | Empty, or `ws://` / `wss://` + host[:port][/path]; see [collector/README.md §3](../collector/README.md#3-point-the-wand-at-the-server) |
+| Data collection wand token (`col_token`), development builds only | empty | Empty or 24–80 of letters, digits and `-_.~+/=`; must match `COLLECTOR_WAND_TOKEN` on the server. A secret: never shown |
 
 The Wi-Fi and MQTT password defaults end up in `sdkconfig` in plain text, so keep them out of `sdkconfig.defaults` and version control, or leave them empty and use the portal.
 

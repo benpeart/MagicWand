@@ -58,6 +58,7 @@ Because the 64×4 arc-length normalizer removes roll, yaw, speed, and vigor vari
   * fidgeting, tapping and aborted half-spells;
   * deliberate shapes that aren't spells, such as a heart, a figure 8 or a house.
 * **Retired spells:** folders of spells dropped from the list (`gesture_lumos`, `gesture_nox`, `gesture_expelliarmus`, `gesture_wingardium_leviosa`) train as `negative`. Keep them.
+* **Reshaped spells:** spell list 3 (December 2026) changed the shapes of Avada Kedavra, Alohomora and Petrificus Totalus so every spell starts at the bottom ([spell_detection_design.md §8](spell_detection_design.md#8-spell-vocabulary)). Captures in `data/raw` don't record which list they were cast from, so move any `gesture_avada_kedavra`, `gesture_alohomora` or `gesture_petrificus_totalus` captures made before then into `gesture_negative`, or delete them; otherwise the old shapes train as the new spells. Sessions from the data-collection app do record the list, and extraction handles them ([data_collection.md §10](data_collection.md#10-extraction-recordings-to-training-and-tuning-data)).
 
 ---
 
@@ -172,4 +173,4 @@ The `state` trigger also fires when the entity becomes unavailable and comes bac
 * **Too many false spells:** raise `CONFIDENCE_THRESHOLD` (default `0.85f`) or `MARGIN_THRESHOLD` (default `0.30f`) in `main/inference_task.cpp`, and add more real-world `negative` captures. Detector settings such as `STILL_MS` are tuned from recorded sessions with [tune_detection.py](../tools/tune_detection.md).
 * **Too many fizzles:** a fizzle means the model's best guess was a spell, but not surely enough. More captures of that spell help most; `WAND_FIZZLE` (`menuconfig` → Magic Wand Feedback) turns the fizzle off.
 * **Crisp spells rejected:** lower `MIN_GESTURE_ARC_RAD` slightly in `main/gesture_normalize.h` (default `0.35f` rad, ~20°), and make sure you hold still ~180 ms after picking the wand up so it arms before casting. In everyday use the wand is dark; to see when it is armed, turn on `WAND_STATUS_LIGHTS` (`menuconfig` → Magic Wand Feedback).
-* **Light & deep sleep:** unplug USB-C so the wand runs on battery (`VBUS=0`, enabling auto light-sleep), then leave it stationary on a table for 15 seconds in inference mode (`WAND_CAPTURE_MODE 0`) to verify it enters deep sleep and wakes cleanly when picked up.
+* **Light & deep sleep:** unplug USB-C so the wand runs on battery (`VBUS=0`, enabling auto light-sleep), then leave it stationary on a table for 15 seconds to verify it enters deep sleep and wakes cleanly when picked up.

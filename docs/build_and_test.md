@@ -30,7 +30,7 @@ Prerequisites: [setup §1B](setup_and_configuration.md#b-host-compiler-unit-test
   ```powershell
   .\test\run_host_tests.ps1
   ```
-  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 10`, and exits non-zero if anything fails.
+  It builds into `build-host/`, runs every suite, prints `100% tests passed, 0 tests failed out of 11`, and exits non-zero if anything fails.
 * **VS Code:** `Ctrl+Shift+P` → **Tasks: Run Test Task** runs the same script. With the **CMake Tools** extension, `.vscode/settings.json` points it at `test/` (not the ESP-IDF project in the repo root). Select the kit **Visual Studio Build Tools 2022 Release - amd64** once; after that the **Testing** panel lists and runs each suite, and you can set breakpoints in the code under test and debug it with the MSVC debugger.
 
 ### Linux / macOS
@@ -42,6 +42,20 @@ ctest --test-dir build-host --output-on-failure
 ```
 
 Re-run the tests after changing any of the files in the table, the spell list, `WAND_SHAFT_AXIS_*`, or the thresholds in their headers. To add a suite, add a `wand_host_test(...)` line to `test/CMakeLists.txt`.
+
+### Data-Collection Server Tests
+
+The collector ([collector/README.md](../collector/README.md)) has two test scripts of its own, run with the repository's venv:
+
+```powershell
+.\.venv\Scripts\python collector\test_collector.py        # server: sign-in, wand link, sessions, stream lease, low-memory warning (seconds)
+.\.venv\Scripts\python collector\test_app_browser.py      # participant app in headless Edge, with a simulated wand (a few minutes)
+```
+
+* **`test_collector.py`** (`unittest`, needs `aiohttp`) runs the server in-process with a fake wand and browser.
+* **`test_app_browser.py`** (needs `pip install playwright` and Microsoft Edge, or `WAND_TEST_BROWSER=chromium` after `playwright install chromium`) plays a right-handed participant on the keyboard: sign-in, new person, tutorial, wand check, lessons, every kind of question, an undo, and stop and save. It checks the browser logged no errors and that the session files hold the steps, captures and answers. An optional argument sets how many answers to give (default 40). On Windows, set `PYTHONIOENCODING=utf-8` if it fails printing emoji.
+
+Run both after changing anything in `collector/`, before deploying.
 
 ---
 

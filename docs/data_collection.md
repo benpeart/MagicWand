@@ -35,6 +35,7 @@ Nothing else is collected. Data stays on the organizer's home server. The admin 
                                                       ├─ /wand   the wand link: stream, captures, commands
  Any browser (phone, tablet, laptop) ── HTTPS ──►     ├─ /       participant app (shared password)
    https://magicwand.peartcraft.com                   ├─ /admin  admin page (admin password)
+                                                      ├─ /console organizer's console (shared password)
                                                       └─ data/sessions/... (written as it happens)
 ```
 
@@ -167,9 +168,13 @@ The reference animations are drawn by our own code from the points, run through 
 For the organizer, at `https://magicwand.peartcraft.com/admin`:
 * each person: casting hand, age group, points, sessions, captures, lost readings, judgements to review;
 * live sessions: lost readings, judgements to review, browsers connected;
-* the wand: connected, battery, firmware, calibration;
+* the wand: connected, battery, firmware, calibration, and a warning when it is short of internal RAM;
 * deleting a person's data;
 * downloading all data as a zip.
+
+**Low memory.** The wand reports its free internal RAM and the lowest since it started (`ram_free`, `ram_min`). Below 15 KB (`LOW_RAM_BYTES` in [hub.py](../collector/hub.py)) its network link starts failing, so spells don't arrive. The admin page, the console and the participant app all warn, and the session logs `wand_low_ram` once per connection. Firmware 2.4.7 fixed the cause found so far ([Hardware Design §7](hardware_design.md#7-wi-fi-only-power-management), *Internal RAM*).
+
+**Console** (`/console`, the participant password): the organizer's bare session screen, from before the participant app. Pick a person, start a session, watch the wand's state and captures live, and mark the recording (`note` events). Useful for testing the wand or recording something outside the curriculum.
 
 ## 9. Session Data
 
@@ -183,6 +188,9 @@ sessions/                         # in the server's data volume
       stream_index.jsonl          # per received batch: server time, byte offset, last wand time (clock mapping)
       events.jsonl                # one JSON object per line, appended as it happens
       captures/NNNN.json          # format-2 captures from the wand, as received
+unassigned/<device-id>/<date>/    # captures that arrived with no session running
+power_log.csv                     # the wand's battery records (power-log container, tools/power_log.md)
+boot_profile.jsonl                # every boot and wake timing record (tools/boot_timing.md)
 ```
 
 Events carry the server time; `stream_index.jsonl` maps it to the wand's time. Main types:
@@ -200,6 +208,11 @@ Events carry the server time; `stream_index.jsonl` maps it to the wand's time. M
 | `answer` | the wrap-up questions |
 | `reward` | points, badge |
 | `menu` | skip, stop, resume |
+| `note` | a mark the organizer made on the console (§8) |
+| `wand_connected` / `wand_disconnected` / `wand_hello` | the wand's link during the session; the hello holds firmware, IMU and detector settings |
+| `wand_stream` | streaming turned `on` or off, and readings `dropped` by the wand |
+| `wand_low_ram` | `ram_free`, `ram_min` (§8) |
+| `browser_left` / `browser_resumed` | the app's page closed or came back; the session carries on |
 
 Stream and event files are append-only. A crash loses at most the last second.
 
@@ -237,17 +250,18 @@ Stream and event files are append-only. A crash loses at most the last second.
 
 ### 12.1 Running the Pilot
 
-The pilot checks the six spells, the app and the detector's positioning-move rules (firmware 2.4.0; [spell_detection_design.md §7](spell_detection_design.md#7-positioning-moves)) on a few people before everyone records.
+The pilot checks the six spells, the app and the detector's positioning-move rules (firmware 2.4.8; [spell_detection_design.md §7](spell_detection_design.md#7-positioning-moves)) on a few people before everyone records.
 
 **Before:**
 1. Deploy the collector: `.\tools\deploy_collector.ps1 -Restart` ([page](../tools/deploy_collector.md)).
 2. Build the capture firmware (`WAND_CAPTURE_MODE 1`, the default in the repository) and put it on the wand, over USB or with [upload_firmware.ps1](../tools/upload_firmware.md).
-3. On the admin page, check that the wand connects with firmware **2.4.0**, a calibrated IMU and a charged battery. Calibrate it if needed ([Setup](setup_and_configuration.md)).
+3. On the admin page, check that the wand connects with firmware **2.4.8** or later, a calibrated IMU, a charged battery and no low-memory warning. Calibrate it if needed ([Setup](setup_and_configuration.md)).
 4. Run a short session yourself, and check that the light turns green only with the wand pointing forward, and that a caught cast shows the green flash.
 
 **During:** the organizer does the whole curriculum (2–3 sessions, so every spell is learned and cast from memory); the others do at least one session each, ideally one left-handed. Watch for:
 * people waiting at yellow after a spell because the wand ended up pointing outside the cone (say so if the app's wording doesn't);
-* the move to a spell's starting point being caught instead of the spell, above all for the spells that start at the top or bottom of their shape;
+* the move to a spell's starting point being caught instead of the spell. Every spell now starts at the bottom (spell list 3), so this should be rare; Specialis Revelio, which starts in the centre, is the one to watch;
+* Avada Kedavra, now drawn upward, being confused with handling: recorded non-spell motions came within 0.37 of it, inside the 0.45 match limit ([spell_detection_design.md §8](spell_detection_design.md#8-spell-vocabulary));
 * spells people find hard to remember or to draw.
 
 **After:**

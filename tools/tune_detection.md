@@ -54,6 +54,6 @@ Then it reports:
 
 A detection the wand's normalizer would reject (too little tip movement) isn't counted, since it never reaches the recognizer. That check needs the PC normalizer (`.\test\run_host_tests.ps1`); without it every detection counts.
 
-**Before changing the firmware:** a few sessions from one person can make several settings look equally good. Record more people, on different days, standing and sitting, then change the `#define`s in `gesture_task.cpp` and `FIRMWARE` in `detector.py` together. For the ready limits, also check where the six spells start and end: a band the old sessions favour can block a spell that starts at the top or bottom of its shape ([spell_detection_design.md §7](../docs/spell_detection_design.md#7-positioning-moves)).
+**Before changing the firmware:** a few sessions from one person can make several settings look equally good. Record more people, on different days, standing and sitting, then change the `#define`s in `gesture_task.cpp` and `FIRMWARE` in `detector.py` together. For the ready limits, also check where the six spells start and end: a band the old sessions favour can block a spell that starts low (every spell since spell list 3 starts at the bottom of its shape, pointing forward) or a cast straight after another that ended high ([spell_detection_design.md §7](../docs/spell_detection_design.md#7-positioning-moves)).
 
 Needs `numpy`.

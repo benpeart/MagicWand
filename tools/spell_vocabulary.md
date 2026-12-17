@@ -33,7 +33,7 @@ For each shape (`*` marks the spells in use):
 
 **Distances** are the participant app's ([collector/static/spells.js](../collector/static/spells.js) `pathDistance`): 64 points evenly spaced along the path, centred and scaled to an RMS radius of 1, then the mean point distance at the best alignment. 0 is the same path. Good casts in the first sessions sat 0.02–0.56 from their own spell, so shapes closer than about 0.4 risk being confused.
 
-**The rules** it checks: no spell may be another spell reversed or mirrored, a piece of another, or a common handling motion.
+**The rules** it checks: no spell may be another spell reversed or mirrored, a piece of another, or a common handling motion. It doesn't check the newest rule (spell list 3, [§8](../docs/spell_detection_design.md#8-spell-vocabulary)): a spell starts where the wand points when it's ready and goes up or around from there. Check that by eye: the shape's first point should be at or near its bottom (dipping no more than about 15 % of its height below it), and its first stroke must not go straight up, which is what raising the wand into position looks like.
 
 ## Adding a candidate
 

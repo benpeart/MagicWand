@@ -47,14 +47,14 @@ Six spells from *A beginner's guide to wand motions*, chosen because the wand ca
 | Guide | What It Covers |
 | :--- | :--- |
 | [**Setup & Configuration**](docs/setup_and_configuration.md) | Development machine setup (ESP-IDF, Python venv), the `MagicWand-Setup-XXXX` Wi-Fi setup portal, the guided BNO085 calibration, and the Home Assistant entities, buttons and diagnostics. |
-| [**Build & Test Guide**](docs/build_and_test.md) | Building & flashing the ESP32-S3, running the host-side unit tests, and live 2D spell verification before recording training data. |
+| [**Build & Test Guide**](docs/build_and_test.md) | Building & flashing the ESP32-S3, running the host-side unit tests and the data-collection server's tests, measuring wake time and battery drain, and live 2D spell verification before recording training data. |
 | [**Hardware Design & Power Guide**](docs/hardware_design.md) | OMGS3 pinout, prototype wiring, **complete custom-PCB schematic, netlist & BOM** (BNO086, LP5813 RGB LED driver, DRV2605L haptic driver, optional speaker, USB-C), feedback effects and status lights, low-power mods and wake-on-motion deep sleep. |
 | [**Firmware Updates (OTA)**](docs/ota_updates.md) | Updating a sealed wand over Wi-Fi: uploading a build from the settings page or the PC, signing, automatic rollback. |
 | [**Wi-Fi Design**](docs/wifi_design.md) | How the wand connects fast, roams between access points and repairs its own connection; when the setup portal opens; recommended router (UniFi) settings; Home Assistant diagnostics. |
 | [**Guided Data Collection**](docs/data_collection.md) | The self-service, gamified app that collects training and tuning data from family and friends: what is recorded and why, how casts are judged, the curriculum, and how recordings become training data. Its server runs in Docker on a home server ([collector/README.md](collector/README.md)). |
 | [**Spell Detection Design Note**](docs/spell_detection_design.md) | Start/stop detection versus a continuous model, evidence from the first participant sessions, positioning moves, why these six spells, and the film-style feedback. |
 | [**Training & Deployment Guide**](docs/training_and_deployment.md) | Capturing training data (spells + `negative` class), training and exporting the INT8 model to `main/model.cpp`, switching to live inference mode, and Home Assistant automations. |
-| [**Tools**](tools/README.md) | One page per script in `tools/`: the capture server, detector tuning, spell screening, firmware upload, retail build, collector deploy, boot timing and the power log. |
+| [**Tools**](tools/README.md) | One page per script in `tools/`: the capture server, detector tuning, spell screening, firmware upload, retail build, collector deploy, boot timing, the wake trace and the power log. |
 
 ---
 
@@ -108,6 +108,7 @@ Six spells from *A beginner's guide to wand motions*, chosen because the wand ca
 │   ├── battery_state.c/.h          # Pure-C battery state and time to full for Home Assistant (host-tested)
 │   ├── power_log.cpp/.h            # Battery charge over time, for the drain in each state (tools/power_log.py)
 │   ├── boot_profile.cpp/.h         # How long each step of a boot or wake takes (tools/boot_timing.py)
+│   ├── wake_trace.cpp/.h           # IMU readings of the first 5 s after a pickup, in PSRAM (tools/wake_trace.py, dev builds)
 │   ├── wifi_mgr.cpp/.h             # Networking API, saved settings, setup portal web page + captive DNS
 │   ├── wifi_supervisor.cpp/.h      # Station owner: fast connect, roaming, repair ladder, portal decisions
 │   ├── wifi_policy.c/.h            # Pure-C Wi-Fi decisions: reasons, AP ranking, backoff, ladder (host-tested)
@@ -121,7 +122,11 @@ Six spells from *A beginner's guide to wand motions*, chosen because the wand ca
 │   ├── collector_link.cpp/.h       # TLS WebSocket to the data-collection server (dev builds)
 │   └── magic_wand.yaml             # Home Assistant dashboard card (event + battery + RSSI)
 ├── collector/                      # Data-collection server (Docker, behind the reverse proxy): app, admin, wand link
-│   └── static/spells.json          # The spell list: names, shapes, class order
+│   ├── server.py, hub.py, auth.py, store.py  # Routes, wand link and sessions, sign-in, files (collector/README.md)
+│   ├── test_collector.py           # Server tests
+│   ├── test_app_browser.py         # Participant app in headless Edge, with a simulated wand
+│   └── static/                     # Participant app, console, admin page
+│       └── spells.json             # The spell list: names, shapes, class order
 ├── training/
 │   ├── spells.py                   # The spell list for Python (reads spells.json)
 │   ├── wand_capture.py             # Loads captures; the PC build of the wand's normalizer
@@ -151,6 +156,7 @@ Six spells from *A beginner's guide to wand motions*, chosen because the wand ca
 │   ├── build_retail.ps1            # Build the retail firmware (sdkconfig.retail) into build-retail/
 │   ├── deploy_collector.ps1        # Copy the collector to the home server and rebuild it
 │   ├── boot_timing.py              # Wake timings over many sleep cycles (MQTT)
+│   ├── wake_trace.py               # IMU readings of the first 5 s after a pickup (MQTT)
 │   └── power_log.py                # Drain per state from the power log
 ├── partitions.csv                  # 8 MB flash: NVS + two 3 MB OTA firmware slots + crash dump
 ├── version.txt                     # Firmware version (shown in Home Assistant and on the settings page)

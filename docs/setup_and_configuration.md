@@ -81,7 +81,7 @@ python "$IDF_PATH/components/partition_table/parttool.py" --port COMx erase_part
 
 ### B. Hardware Pinout Verification (OMGS3)
 Verify these defaults in `sdkconfig.defaults` and `main/led_status.cpp` match your OMGS3 wiring:
-* **BNO085 SPI + Wake (`sdkconfig.defaults`):**
+* **BNO085 SPI + Wake (`sdkconfig.defaults`, `CONFIG_WAND_BNO_PIN_{MOSI,MISO,SCLK,CS,WAKE,RST,HINTN}`; menuconfig → Magic Wand Hardware):**
   * `DI` (MOSI): **GPIO 6** (`MO`)
   * `SDA` (MISO): **GPIO 5** (`MI`)
   * `SCL` (SCLK): **GPIO 4** (`CLK`, 3 MHz)
@@ -142,6 +142,6 @@ The wand uses MQTT discovery, so it appears automatically as a device named **Ma
 | Start WiFi setup | Button | Opens the setup portal while connected (§2A) |
 | ~27 diagnostics | Sensors / binary sensors | Wi-Fi (RSSI, access point, channel, IP, connect time, reconnects, roams, driver restarts, last disconnect reason), power (voltage, USB power, and a charge/drain rate in %/h that is created disabled; enable it in Home Assistant when debugging the battery), system (uptime, boots, wakes, reset reason, last crash, free heap, LED driver), IMU (state: `ok` / `stalled` / `not_found`, accuracy, report timeouts, calibration result) and spell counts. Full list: [Wi-Fi Design](wifi_design.md) §11 |
 
-All values are **retained** on the broker, so Home Assistant shows the last known values while the wand sleeps. Topics are under `wand/<device ID>/` (`spell`, `battery`, `diag`, `status`, `cmd`). If you change the device ID in the portal, the wand removes the entities it created under the old ID.
+All values are **retained** on the broker, so Home Assistant shows the last known values while the wand sleeps. Topics are under `wand/<device ID>/` (`spell`, `battery`, `diag`, `status`, `cmd`), plus three for development that Home Assistant ignores: `power` (the power log, [tools/power_log.md](../tools/power_log.md)), `boot_profile` and `wake_trace` (wake timing, [tools/boot_timing.md](../tools/boot_timing.md)). `cmd` takes `calibrate` and `wifi_setup` (what the two buttons send; publishing them yourself, e.g. `mosquitto_pub -t wand/<device ID>/cmd -m calibrate -q 1`, does the same), and in development builds `sleep_test` ([Build & Test](build_and_test.md#measuring-wake-time)). If you change the device ID in the portal, the wand removes the entities it created under the old ID.
 
 The buttons rely on a **persistent MQTT session**: the wand connects with its device ID as a fixed MQTT client ID and `clean_session = false`, so the broker holds a button press for a sleeping wand. Mosquitto (the Home Assistant add-on) does this by default. Two wands with the same device ID would disconnect each other, so give each wand its own in the portal.
