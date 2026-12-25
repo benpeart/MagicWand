@@ -83,6 +83,10 @@ async def security_headers(request: web.Request, handler):
     resp.headers.setdefault("X-Content-Type-Options", "nosniff")
     resp.headers.setdefault("Referrer-Policy", "same-origin")
     resp.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+    if request.path.startswith("/static/"):
+        # Ask before reusing a copy (the ETag makes that cheap), or browsers keep
+        # running the old app for a while after an update
+        resp.headers.setdefault("Cache-Control", "no-cache")
     return resp
 
 
@@ -336,7 +340,7 @@ async def browser_ws(request: web.Request):
             if current is not None and current.session.closed:
                 current = None
     finally:
-        hub.browser_left(ws, current)
+        await hub.browser_left(ws, current)
     return ws
 
 

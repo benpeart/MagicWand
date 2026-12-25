@@ -95,6 +95,10 @@ class CollectorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.client.get("/api/admin/overview")).status, 200)
         self.assertEqual((await self.client.get("/api/me")).status, 200)
 
+    async def test_app_files_are_revalidated(self):
+        r = await self.client.get("/static/app.js")
+        self.assertEqual(r.headers["Cache-Control"], "no-cache")
+
     async def test_open_redirect_refused(self):
         for bad in ("//evil.example", "https://evil.example", "/\\evil"):
             r = await self.sign_in(PASSWORD, bad)
@@ -263,6 +267,53 @@ class CollectorTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r.status, 200)
         self.assertFalse((self.data / "sessions" / person["id"]).exists())
 
+        await browser.close()
+        await wand.close()
+
+    async def test_light_hold(self):
+        await self.sign_in()
+        person = await (await self.client.post("/api/people", json={"name": "Ginny", "hand": "right"})).json()
+        wand = await self.wand()
+        browser = await self.client.ws_connect("/ws")
+        await browser.send_str(json.dumps({"op": "hold", "on": True}))
+        self.assertEqual((await self.recv_json(browser, "error"))["message"], "No session")
+        await browser.send_str(json.dumps({"op": "start", "person": person["id"]}))
+        started = await self.recv_json(browser, "session")
+
+        async def held():
+            return (await self.recv_json(wand, "hold_light"))["seconds"]
+
+        await browser.send_str(json.dumps({"op": "hold", "on": True}))
+        self.assertEqual(await held(), 30)
+        await browser.send_str(json.dumps({"op": "hold", "on": False}))
+        self.assertEqual(await held(), 0)
+        # A wand that reconnects mid-session is told again
+        await browser.send_str(json.dumps({"op": "hold", "on": True}))
+        self.assertEqual(await held(), 30)
+        await wand.close()
+        while (await self.recv_json(browser, "wand"))["wand"].get("connected", True):
+            pass
+        wand = await self.wand()
+        self.assertEqual(await held(), 30)
+        # Nobody left to release it: the server does
+        await browser.close()
+        self.assertEqual(await held(), 0)
+        # Ending a session releases it too
+        browser = await self.client.ws_connect("/ws")
+        await browser.send_str(json.dumps({"op": "resume", "session": started["session"]}))
+        await self.recv_json(browser, "session")
+        await browser.send_str(json.dumps({"op": "hold", "on": True}))
+        self.assertEqual(await held(), 30)
+        await browser.send_str(json.dumps({"op": "event", "event": {"type": "early_cast", "captures": []}}))
+        await browser.send_str(json.dumps({"op": "end"}))
+        self.assertEqual(await held(), 0)
+        await self.recv_json(browser, "session_ended")
+
+        folder = self.data / "sessions" / person["id"] / started["session"]
+        events = [json.loads(line) for line in (folder / "events.jsonl").read_text().splitlines()]
+        self.assertEqual([e["on"] for e in events if e["type"] == "light_hold"],
+                         [True, False, True, False, True, False])
+        self.assertIn("early_cast", [e["type"] for e in events])
         await browser.close()
         await wand.close()
 

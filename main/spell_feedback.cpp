@@ -266,6 +266,9 @@ void spell_feedback_capture_rejected(void)
 
 void spell_feedback_capture_delivered(bool ok)
 {
+    // A cast made while the app holds the light yellow doesn't count: no "caught it" green
+    if (ok && led_status_ready_held())
+        return;
     led_status_flash(ok ? WAND_LED_SUCCESS : WAND_LED_ERROR, ok ? 400 : 450);
 }
 

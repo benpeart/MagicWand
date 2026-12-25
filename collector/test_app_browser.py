@@ -53,6 +53,7 @@ class FakeWand:
     def __init__(self):
         self.state, self.stability, self.t_us, self.streaming, self.casts = 1, 2, 1_000_000, False, 0
         self.singles = 0  # Single-spell casts (not pairs)
+        self.held, self.holds = False, 0  # The app holds the light yellow
 
     async def run(self, http: ClientSession, base_ws: str):
         self.ws = await http.ws_connect(base_ws + "/wand", headers={"Authorization": f"Bearer {TOKEN}"})
@@ -63,6 +64,9 @@ class FakeWand:
             cmd = json.loads(msg.data)
             if cmd.get("cmd") == "stream":
                 self.streaming = cmd["seconds"] > 0
+            elif cmd.get("cmd") == "hold_light":
+                self.held = cmd["seconds"] > 0
+                self.holds += self.held
 
     async def _records(self):
         while not self.ws.closed:
@@ -158,12 +162,22 @@ async def main(answers_wanted: int):
 
         answers, last_cast_prompt, shots, results, undone, case_b = 0, None, 0, 0, False, 0
         seen_titles, stars_shot, pair_shot = [], False, False
+        light_problems, cast_early, told_early = set(), False, False
         for _ in range(2000):
             await asyncio.sleep(0.15)
             say = " ".join(await page.locator("#screen .say").all_inner_texts())
+            # Once, cast while a guided spell is still being shown: it mustn't count
+            shown = re.match(r"This is (.+?)\.", say)
+            if shown and wand.held and not cast_early:
+                cast_early = True
+                await wand._capture(SPELLS["spells"][NAME_TO_ID[shown.group(1)]]["points"])
+                continue
+            told_early = told_early or "Good practice!" in say
             m = re.search(r"Go! (.+?), then (.+?)\.", say) or re.search(r"Cast (.+?)!", say)
             if m and say != last_cast_prompt:
                 last_cast_prompt = say
+                if wand.held:
+                    light_problems.add("a cast was asked for with the light still held yellow")
                 for name in m.groups():
                     await wand.cast(NAME_TO_ID[name], single=len(m.groups()) == 1)
                     await asyncio.sleep(0.8)
@@ -182,7 +196,9 @@ async def main(answers_wanted: int):
                     undone = True
                     await page.keyboard.press("u")
                 continue
-            question = buttons[0].startswith(("Yes, a good", "I moved", "Yes, my spell"))
+            question = buttons[0].startswith(("Yes, a good", "I moved", "I cast it wrong"))
+            if question and not wand.held:
+                light_problems.add("the light wasn't held yellow while a cast was judged")
             if question:
                 await assert_fits(page, buttons[0])
             if buttons[0].startswith("Yes, both good") and not pair_shot:
@@ -204,13 +220,14 @@ async def main(answers_wanted: int):
             # Right-handed keys by button: D (1st), S (2nd), A (3rd), W (4th). "Was that a good X?":
             # yes, but "I messed it up" on the 2nd, "It caught me moving into position too"
             # on the 3rd and "Not sure" on the 4th.
-            # "That looked like Y": "the wand got it wrong" (A).
+            # "That looked like Y": "the wand got it wrong" (W, 4th).
             key = "d"
             if buttons[0].startswith("Yes, a good"):
                 results += 1
                 key = {2: "s", 3: "a", 4: "w"}.get(results, "d")
             elif buttons[0].startswith("I moved"):
-                key = "a"
+                key = "w"
+                assert len(buttons) == 4 and "wrong" in buttons[1], buttons
                 # Case B labels every drawing: the spell asked for, the capture, the look-alike
                 captions = await page.locator("figcaption").all_inner_texts()
                 assert len(captions) == 3 and captions[0].startswith("Asked for: ") \
@@ -277,7 +294,14 @@ async def main(answers_wanted: int):
     print("progress:", json.dumps(person["progress"]["counts"]), "points", person["points"])
     print("session end:", meta.get("end_reason"), meta.get("health"))
     print("screenshots in", tempfile.gettempdir(), "(wand_app_*.png)")
-    problems = list(errors)
+    problems = list(errors) + sorted(light_problems)
+    if wand.held or not wand.holds:
+        problems.append(f"light held {wand.holds} times, still held at the end: {wand.held}")
+    early = [e for e in events if e["type"] == "early_cast" and e.get("spell_like")]
+    if not cast_early or not told_early or not early:
+        problems.append(f"early cast: made {cast_early}, person told {told_early}, logged {len(early)}")
+    elif any(c in [e.get("capture") for e in judged] for e in early for c in e["captures"]):
+        problems.append("a cast made on yellow was judged")
     if meta.get("end_reason") != "completed":
         problems.append(f"session ended as {meta.get('end_reason')}")
     if person["progress"]["counts"].get("still") != 3:

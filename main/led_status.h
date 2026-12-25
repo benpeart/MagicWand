@@ -69,6 +69,16 @@ void led_status_set_status_lights(bool on);
 // Sets the persistent background LED state.
 void led_status_set(WandLedState state);
 
+// Data collection: shows the "not ready" yellow in place of the ready green and
+// the recording white, so the person waits until the participant app is
+// listening. Only the light changes: the spell detector arms, records and
+// captures as usual. Ends by itself after ms, so a lost server can't leave the
+// wand yellow; 0 ends it now. No effect with the status lights off.
+void led_status_hold_ready(uint32_t ms);
+
+// True while led_status_hold_ready is in force (and the status lights are on).
+bool led_status_ready_held(void);
+
 // Shows a long-running mode owned by another module (WAND_LED_PROVISIONING while
 // the setup portal is open, WAND_LED_CALIBRATING / _REST during IMU calibration) over the
 // base state until it is cleared with WAND_LED_OFF. Flash notifications still

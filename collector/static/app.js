@@ -9,10 +9,11 @@ import * as C from "./curriculum.js";
 import { unlockAudio, chime, say, setSpeech, speechOn } from "./sound.js";
 import { celebrate, showTotal } from "./rewards.js";
 
-const APP_VERSION = 1;
+const APP_VERSION = 3; // 2: the wand's light is held yellow until the app is listening; 3: "I cast it wrong", gentler prompts
 const SESSION_SUGGEST_MIN = 15;
-const READY_HINT_MS = 12000;
-const CAST_WAIT_MS = 10000;
+const READY_HINT_MS = 6000; // Moving the wand while answering takes a few seconds to settle
+const PRACTICE_MENTION_MS = 5000; // A cast this shortly before "Cast!" may have been meant as the real one
+const CAST_WAIT_MS = 20000; // Nobody is rushed once the light turns green
 const MAX_ATTEMPTS = 4;
 const REST_END_MS = 1500; // A cast is over once the wand has rested this long after a capture
 const MAX_COLLECT_MS = 30000;
@@ -98,6 +99,8 @@ const S = {
   badgesNew: [],
   scratch: null, // this session's scheduler state
   suggested: false,
+  holding: false, // the wand's light is held yellow
+  early: null, // captures that arrive while it is, before a cast is asked for
 };
 
 // ---- events: wand updates, captures, button presses ---------------------------
@@ -160,6 +163,7 @@ function connect() {
     ws.onopen = () => {
       send({ op: "hello" });
       if (S.sessionId) send({ op: "resume", session: S.sessionId });
+      if (S.sessionId && S.holding) send({ op: "hold", on: true }); // The server let go when the link dropped
       resolve();
     };
     ws.onclose = () => {
@@ -177,6 +181,7 @@ function connect() {
         wandBanner();
         emit("wand", m.wand);
       } else if (m.type === "capture") {
+        if (S.early) S.early.push({ ...m, at: Date.now() });
         emit("capture", m);
       } else if (m.type === "session") {
         S.sessionId = m.session;
@@ -355,16 +360,17 @@ function prompt(el, text) {
 const armed = () => S.wand && S.wand.connected !== false && S.wand.state === "armed" && S.wand.stability !== 1;
 
 // Waits until the wand is connected and its detector is armed (held still),
-// nudging the person if it takes a while.
+// nudging the person only if it takes a while: the wand is often still moving
+// from answering the last question.
 async function waitArmed(text, hintEl) {
   let nudged = false;
   while (!armed()) {
     const ev = await next(["wand"], { timeout: READY_HINT_MS, filter: () => armed() });
     if (ev.type === "timeout" && !nudged) {
       nudged = true;
-      prompt(hintEl, S.wand && S.wand.connected === false
-        ? "The wand is asleep. Pick it up to wake it."
-        : "Hold the wand still for a moment, pointing forward.");
+      prompt(hintEl, S.wand && S.wand.connected === false ? "The wand is asleep. Pick it up to wake it."
+        : S.wand && S.wand.stability === 1 ? "Pick up the wand and hold it still, pointing forward."
+          : "Hold the wand still for a moment, pointing forward.");
     }
   }
   if (hintEl) hintEl.textContent = "";
@@ -372,6 +378,32 @@ async function waitArmed(text, hintEl) {
 
 // A pause the menu can interrupt.
 const pause = (ms) => next([], { timeout: ms });
+
+// Holds the wand's light yellow (on), or lets it turn green. The person has one
+// thing to watch: green means the app is listening. Only the light changes; the
+// wand arms and captures as usual, so armed() still tells when it is ready.
+function holdLight(on) {
+  if (!on) S.early = null;
+  if (S.holding === on) return;
+  S.holding = on;
+  send({ op: "hold", on });
+}
+
+// Lets the light turn green for a cast at these spells, once the wand is ready.
+// Casts made while it was yellow don't count: people often trace the shape while
+// it is shown. True if one of the asked spells was cast just now, so the person
+// should be told that the real one is still to come.
+async function release(spells, task, attempt, hintEl) {
+  await waitArmed(null, hintEl);
+  const caps = S.early || [];
+  const asked = caps.filter(usable).map(compare).filter((c) => spells.some((s) => c.dist(s) < MATCH_DIST));
+  const early = asked.length > 0;
+  if (caps.length) log("early_cast", { task: task.id, attempt, spell_like: early, captures: caps.map((c) => c.file) });
+  holdLight(false);
+  return asked.some((c) => Date.now() - c.capture.at < PRACTICE_MENTION_MS);
+}
+
+const PRACTICE = "Good practice! Now the real one.";
 
 // ---- tasks ------------------------------------------------------------------------
 
@@ -431,7 +463,7 @@ const looksLikeASpell = (c) => c.nearest.dist < MATCH_DIST;
 // (docs/data_collection.md §4.3): what the person did, not whose fault it was.
 //   A  one looks most like x:              "Was that a good x?"
 //   B  one looks more like another spell:  "That looked like y. What happened?"
-//   C  none looks like any spell:          replay it, "Is that what you did?"
+//   C  none looks like any spell:          replay it, "What happened?"
 function chooseCase(x, comps) {
   const asX = comps.filter((c) => c.nearest.spell === x && looksLikeASpell(c));
   if (asX.length) return { kase: "A", main: minBy(asX, (c) => c.dist(x)) };
@@ -450,19 +482,20 @@ function chooseCase(x, comps) {
 function question(kase, X, Y) {
   if (kase === "A") return [`Was that a good ${X.name}?`, [
     { id: "good", label: `Yes, a good ${X.name}` },
-    { id: "my_error", label: "No, I messed it up" },
+    { id: "my_error", label: "No, I cast it wrong" },
     { id: "with_positioning", label: "It caught me moving into position too", cls: "" },
     { id: "unsure", label: "Not sure", cls: "" },
   ]];
   if (kase === "B") return [`You were asked for ${X.name}, but that looked like ${Y.name}. What happened?`, [
     { id: "positioning", label: "I moved into position first", cls: "" }, // No answer here is the usual one
+    { id: "my_error", label: `I cast ${X.name} wrong` },
     { id: "wrong_spell", label: `I cast ${Y.name} by mistake` },
     { id: "wand_error", label: `I cast ${X.name}, the wand got it wrong` },
   ]];
-  return ["Is that what you did?", [
-    { id: "my_error", label: "Yes, my spell came out like that" },
-    { id: "wand_error", label: "No, the wand missed part of my spell" },
-    { id: "positioning", label: "That was me moving into position", cls: "" },
+  return [`That didn't look like ${X.name}. What happened?`, [
+    { id: "my_error", label: "I cast it wrong" },
+    { id: "wand_error", label: "I cast it right, the wand missed part of it" },
+    { id: "positioning", label: "I was only moving the wand", cls: "" },
     { id: "unsure", label: "Not sure", cls: "" },
   ]];
 }
@@ -553,12 +586,11 @@ async function spellRep(task) {
     const label = kind === "guided" ? "Learn" : kind === "memory" ? "From memory" : "Free play";
     show(h("p", { class: "muted" }, label), title, kind === "guided" ? ref : h("div", { class: "icon" }, "🪄"), say1, hint);
 
-    // 1. Ready
+    // 1. The light stays yellow until the cast is asked for. The spell is shown
+    // at once; release() waits for the wand to be ready.
+    holdLight(true);
+    S.early = [];
     chime("step");
-    if (!armed()) {
-      prompt(say1, "Pick up the wand and hold it still, pointing forward, until the light turns green.");
-      await waitArmed(null, hint);
-    }
     // 2. Show the spell
     const startWords = end ? ` Start with the wand pointing forward: that's the ${end} of the spell.` : "";
     if (kind === "guided") {
@@ -573,12 +605,14 @@ async function spellRep(task) {
       await pause(600);
     }
     // 3. Cast
+    const early = await release([task.spell], task, attempt, hint);
     chime("cast");
-    prompt(say1, `Cast ${sp.name}!`);
+    prompt(say1, early ? `${PRACTICE} Cast ${sp.name}!` : `Cast ${sp.name}!`);
     hint.textContent = end ? `Start pointing forward (the ${end} of the spell), and hold still when you finish.`
       : "Hold still when you finish.";
     log("step", { phase: "cast", task: task.id, attempt });
     const res = await collectCasts();
+    holdLight(true); // Yellow again while they answer
     const comps = res.caps.filter(usable).map(compare);
     if (!comps.length) {
       await noCast(title, task, attempt, res);
@@ -634,14 +668,17 @@ async function pairRep(task) {
     const title = h("h1", { class: "title" }, `${A.name} → ${B.name}`);
     const say1 = h("p", { class: "say" }), hint = h("p", { class: "hint" });
     show(h("p", { class: "muted" }, "Two in a row"), title, say1, hint);
+    holdLight(true);
+    S.early = [];
     chime("step");
-    if (!armed()) { prompt(say1, "Pick up the wand and hold it still, pointing forward, until the light turns green."); await waitArmed(null, hint); }
     await prompt(say1, `Cast ${A.name}, then ${B.name}, one right after the other.`);
+    const early = await release([a, b], task, attempt, hint);
     chime("cast");
-    prompt(say1, `Go! ${A.name}, then ${B.name}.`);
+    prompt(say1, early ? `${PRACTICE} Go! ${A.name}, then ${B.name}.` : `Go! ${A.name}, then ${B.name}.`);
     hint.textContent = "Pause for a moment between the two, and hold still at the end.";
     log("step", { phase: "cast", task: task.id, attempt, spells: [a, b] });
     const res = await collectCasts(CAST_WAIT_MS + 4000);
+    holdLight(true);
     const comps = res.caps.filter(usable).map(compare);
     if (comps.length < 2) {
       log("pc_detection", { task: task.id, attempt, captures: res.caps.map((c) => c.file), note: "fewer than two spells caught" });
@@ -762,6 +799,8 @@ async function countDone(id) {
 async function runTask(id) {
   const task = C.describe(id);
   log("step", { phase: "start", task: id, block: task.block, rep: (S.progress.counts[id] || 0) + 1 });
+  // Tasks without a cast leave the light as the wand has it
+  if (task.kind === "still" || task.kind === "other") holdLight(false);
   let result;
   try {
     if (task.kind === "still") result = await stillRep(task);
@@ -867,7 +906,7 @@ async function wandCheck() {
 function ledLegend() {
   const rows = [
     ["off", "Dark", "Asleep, or lying on the table. Pick it up."],
-    ["wait", "Yellow", "Wait: hold it still, pointing forward."],
+    ["wait", "Yellow", "Wait for green. Hold it still, pointing forward."],
     ["lowbat", "Blinking yellow", "Wait, and the wand needs charging soon."],
     ["ready", "Dim green", "Ready: cast your spell."],
     ["record", "White", "Recording. Hold still when you finish."],
@@ -888,7 +927,8 @@ async function tutorial() {
     ["✨", "Cast big, smooth spells. The wand sees the path its tip draws in the air. " +
       "Start each spell right where the wand points when the light turns green, even a spell that starts at the top or bottom of its shape: " +
       "if you move the wand into position first, the wand records that move too."],
-    ["💡", "Watch the light on the wand. Yellow means wait: hold it still, pointing forward. Green means ready: cast your spell. " +
+    ["💡", "Watch the light on the wand. Yellow means wait: hold it still, pointing forward, while the screen gets ready. " +
+      "Green means go: cast your spell. You can practise the shape on yellow, but only a spell cast on green counts. " +
       "It turns white while it records, and this computer clicks when it starts and stops. " +
       "Hold still when you finish: a green flash means the wand caught it, and red blinks mean try again. " +
       "If a spell ends with the wand pointing up at the ceiling or down at the floor, bring it back to pointing forward for the next one.",
@@ -897,7 +937,7 @@ async function tutorial() {
     ["🤔", "After each cast you'll see what the wand saw, and we'll ask what you did. " +
       "If it looks like the spell, tell us if it was a good one. " +
       "If it looks like a different spell, tell us what happened: maybe you moved the wand into position first, or cast the other spell by mistake. " +
-      "If it doesn't look like any spell, tell us if that's what you did, or if it was just you moving the wand into position. \"Not sure\" is always a fine answer."],
+      "If it doesn't look like any spell, tell us whether you cast it wrong, the wand missed part of it, or you were only moving the wand. \"Not sure\" is always a fine answer."],
     ["↩️", `Pressed the wrong answer? Right after you answer, "Saved ✓ Undo" shows for a moment: press it, or ${undo}, to answer again.`],
     ["⭐", "Every try earns a star. There are no wrong answers: telling us honestly what went wrong helps just as much as a good cast."],
   ];
@@ -1015,6 +1055,8 @@ async function session(resumed) {
       return;
     }
     reason = "stopped";
+  } finally {
+    holdLight(false);
   }
   if (reason === "graduated") await graduate();
   await wrapUp(reason);

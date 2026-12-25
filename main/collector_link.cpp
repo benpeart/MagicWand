@@ -19,6 +19,7 @@
 
 #include "battery_fg.h"
 #include "gesture_task.h"
+#include "led_status.h"
 #include "raw_stream.h"
 #include "wand_settings.h"
 #include "wand_stats.h"
@@ -128,6 +129,12 @@ static void handle_command(const char *data, int len)
         if (cJSON_IsNumber(sec) && sec->valuedouble >= 0 && sec->valuedouble <= 3600)
             raw_stream_request((uint32_t)sec->valuedouble);
     }
+    else if (cJSON_IsString(cmd) && strcmp(cmd->valuestring, "hold_light") == 0)
+    {
+        const cJSON *sec = cJSON_GetObjectItemCaseSensitive(msg, "seconds");
+        if (cJSON_IsNumber(sec) && sec->valuedouble >= 0 && sec->valuedouble <= 3600)
+            led_status_hold_ready((uint32_t)(sec->valuedouble * 1000));
+    }
     else
     {
         ESP_LOGW(TAG, "Unknown command: %.*s", len, data);
@@ -150,6 +157,7 @@ static void on_event(void *arg, esp_event_base_t base, int32_t id, void *event_d
     case WEBSOCKET_EVENT_DISCONNECTED:
         ESP_LOGW(TAG, "Disconnected");
         s_ready = false;
+        led_status_hold_ready(0); // The server asks again when the link is back
         break;
     case WEBSOCKET_EVENT_DATA:
         // Commands are small: one whole text frame each

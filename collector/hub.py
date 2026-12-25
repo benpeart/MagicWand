@@ -6,6 +6,10 @@ keeps the wand streaming with a lease (a "stream" command every
 LEASE_RENEW_S that lasts LEASE_S), so a wand whose server goes away stops
 streaming and sleeps again. Everything the wand sends during a session goes
 into the session's files; the browser gets a live summary.
+
+The browser can also ask for the wand's light to be held yellow ("hold") while
+the person isn't meant to cast. That goes to the wand as a "hold_light" command
+on the same kind of lease, and into the session's files as "light_hold".
 """
 
 from __future__ import annotations
@@ -37,7 +41,8 @@ GAP_US = 15_000  # A step between readings longer than this counts readings as l
 LOW_RAM_BYTES = 15_000
 
 # Events a browser may log (docs/data_collection.md §9). The server logs the rest itself.
-BROWSER_EVENTS = {"step", "prompt", "judgement", "judgement_undo", "reward", "menu", "pc_detection", "answer", "note"}
+BROWSER_EVENTS = {"step", "prompt", "judgement", "judgement_undo", "reward", "menu", "pc_detection", "early_cast",
+                  "answer", "note"}
 
 
 class WandConn:
@@ -90,6 +95,7 @@ class LiveSession:
                        "to_review": 0}  # Judgements to check by hand before training (docs/data_collection.md §4.3)
         self.last_judgement_review = False  # What an undo takes back
         self.last_t_us: int | None = None  # Last reading saved, across wand reconnects
+        self.hold = False  # The wand's light is held yellow
         self.task = asyncio.create_task(self._lease_loop())
 
     @property
@@ -103,6 +109,8 @@ class LiveSession:
                 if wand:
                     try:
                         await wand.send({"cmd": "stream", "seconds": LEASE_S})
+                        if self.hold:
+                            await wand.send({"cmd": "hold_light", "seconds": LEASE_S})
                     except ConnectionError:
                         pass
                 if not self.browsers:
@@ -115,6 +123,22 @@ class LiveSession:
                 await asyncio.sleep(LEASE_RENEW_S)
         except asyncio.CancelledError:
             pass
+
+    async def set_hold(self, on: bool) -> None:
+        """Holds the wand's light yellow, or lets it show ready again."""
+        if on == self.hold or self.session.closed:
+            return
+        self.hold = on
+        self.session.event("light_hold", on=on)
+        await self.send_hold()
+
+    async def send_hold(self) -> None:
+        wand = self.hub.wands.get(self.device_id)
+        if wand:
+            try:
+                await wand.send({"cmd": "hold_light", "seconds": LEASE_S if self.hold else 0})
+            except ConnectionError:
+                pass
 
     async def broadcast(self, obj: dict) -> None:
         text = json.dumps(obj)
@@ -197,6 +221,7 @@ class Hub:
     async def end_session(self, live: LiveSession, reason: str) -> None:
         if live.session.closed:
             return
+        await live.set_hold(False)
         live.session.event("session_end", reason=reason, health=live.health)
         live.session.update_meta(ended=time.strftime("%Y-%m-%dT%H:%M:%S%z"), end_reason=reason, health=live.health)
         live.session.close()
@@ -235,6 +260,8 @@ class Hub:
         if live:
             live.session.event("wand_connected", hello=hello)
             await wand.send({"cmd": "stream", "seconds": LEASE_S})
+            if live.hold:
+                await live.send_hold()
         log.info("Wand %s connected (firmware %s)", device_id, hello.get("firmware"))
         self._check_ram(wand, live)
         await self.notify_lobby()
@@ -407,6 +434,11 @@ class Hub:
                 current.health["to_review"] -= current.last_judgement_review
                 current.last_judgement_review = False
             return current
+        if op == "hold":
+            if not current:
+                raise ValueError("No session")
+            await current.set_hold(bool(msg.get("on")))
+            return current
         if op == "end":
             if current:
                 reason = msg.get("reason") if msg.get("reason") in ("completed", "stopped") else "stopped"
@@ -414,9 +446,11 @@ class Hub:
             return None
         raise ValueError("Unknown request")
 
-    def browser_left(self, ws: web.WebSocketResponse, current: LiveSession | None) -> None:
+    async def browser_left(self, ws: web.WebSocketResponse, current: LiveSession | None) -> None:
         self.lobby.discard(ws)
         if current:
             current.browsers.discard(ws)
             if not current.session.closed:
                 current.session.event("browser_left")
+                if not current.browsers:
+                    await current.set_hold(False)  # Nobody is left to release it

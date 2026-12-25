@@ -79,6 +79,8 @@ static int64_t s_effect_until_us = 0;
 static bool s_status_lights = false;
 // Battery low: WAND_LED_WAKING blinks instead of glowing steadily.
 static bool s_low_battery = false;
+// Until this time ARMED and ACTIVE show as WAKING (led_status_hold_ready).
+static int64_t s_hold_until_us = 0;
 // Once set (just before deep sleep) the LEDs must stay off: later state requests
 // from other tasks are ignored so they can't re-light or re-power the driver.
 static volatile bool s_powered_off = false;
@@ -794,10 +796,17 @@ static void led_status_task(void *arg)
         s_effect_fn = NULL;
 
         bool in_flash = (now < s_flash_until_us);
+        bool held = s_status_lights && now < s_hold_until_us;
+        WandLedState base = s_base_state;
+        if (held && (base == WAND_LED_ARMED || base == WAND_LED_ACTIVE))
+            base = WAND_LED_WAKING;
         WandLedState active = in_flash                          ? s_flash_state
                               : (s_overlay_state != WAND_LED_OFF) ? s_overlay_state
-                                                                  : s_base_state;
-        int64_t flash_rem_us = in_flash ? (s_flash_until_us - now) : 0;
+                                                                  : base;
+        // Time until a timed layer ends, when a static state has to be redrawn
+        int64_t timed_rem_us = in_flash ? (s_flash_until_us - now) : 0;
+        if (held && (timed_rem_us == 0 || s_hold_until_us - now < timed_rem_us))
+            timed_rem_us = s_hold_until_us - now;
         bool powered_off = s_powered_off;
         if (!powered_off)
         {
@@ -824,9 +833,9 @@ static void led_status_task(void *arg)
             wait_ticks = pdMS_TO_TICKS(LED_TICK_MS);
             phase_ms += LED_TICK_MS;
         }
-        else if (in_flash && flash_rem_us > 0)
+        else if (timed_rem_us > 0)
         {
-            uint32_t rem_ms = (uint32_t)((flash_rem_us + 999LL) / 1000LL);
+            uint32_t rem_ms = (uint32_t)((timed_rem_us + 999LL) / 1000LL);
             wait_ticks = pdMS_TO_TICKS(rem_ms > 0 ? rem_ms : 1);
         }
         else
@@ -897,6 +906,30 @@ void led_status_set_status_lights(bool on)
 
     if (s_led_task_hdl)
         xTaskNotifyGive(s_led_task_hdl);
+}
+
+void led_status_hold_ready(uint32_t ms)
+{
+    if (!s_led_lock || s_powered_off)
+        return;
+
+    xSemaphoreTake(s_led_lock, portMAX_DELAY);
+    s_hold_until_us = ms ? esp_timer_get_time() + (int64_t)ms * 1000LL : 0;
+    xSemaphoreGive(s_led_lock);
+
+    if (s_led_task_hdl)
+        xTaskNotifyGive(s_led_task_hdl);
+}
+
+bool led_status_ready_held(void)
+{
+    if (!s_led_lock)
+        return false;
+
+    xSemaphoreTake(s_led_lock, portMAX_DELAY);
+    const bool held = s_status_lights && esp_timer_get_time() < s_hold_until_us;
+    xSemaphoreGive(s_led_lock);
+    return held;
 }
 
 void led_status_set(WandLedState state)

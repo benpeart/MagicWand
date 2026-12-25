@@ -57,9 +57,11 @@ Nothing else is collected. Data stays on the organizer's home server. The admin 
 5. **Wrap-up:** points and badges earned, progress toward graduation, three quick questions (which spell was hardest, which felt best, what was awkward), see you next time.
 
 ### 4.2 One spell repetition
-1. **Get ready:** "Pick up the wand and hold it still, pointing forward." The app watches the wand's detector state in the stream and moves on as soon as the wand is armed (with a timeout, and a hint if it never arms).
+**The light is the go signal.** The app holds the wand's light yellow from the start of a spell rep until it is listening for the cast, and again while the person answers, so green always means "cast now". People were starting while the spell was still being drawn or read out: the app dropped that cast and took the next movement, usually the wand being lowered, as the cast. Only the light is held. The detector arms, records and captures as usual, so the recordings are the same. The server renews the hold on a 30 s lease, so a lost app or server can't leave the wand yellow. Tasks without a cast don't hold it. A spell cast on yellow doesn't count: the app logs `early_cast`. People often trace the shape while it is shown, so the app only mentions it, as "Good practice! Now the real one", when the asked spell ended within 5 s of the green light.
+
+1. **Get ready:** the spell is shown at once, with the light yellow. The app watches the wand's detector state in the stream and asks for the cast only when the wand is armed. It says nothing about the wand unless it is still not armed after 6 s: people are often still moving it from answering.
 2. **Show the spell:** in a guided rep, an animated reference (start dot, the path drawn over ~1.5 s, direction arrows, end marker) plus the spoken spell name and path. In a from-memory rep, just the name. A spell that starts at the bottom of its shape (all but Specialis Revelio, which starts in the centre) adds "Start with the wand pointing forward: that's the bottom of the spell", and the cast prompt repeats it, so nobody lowers the wand first.
-3. **Cast:** a distinct chime and "Cast *Alohomora*!". The app then collects **every** capture until the wand has rested for 1.5 s after the last one (at most 30 s). People often move into position first, and the wand may catch that too. The PC ticks when the wand starts recording and tocks when a capture arrives, so an early trigger is heard at once.
+3. **Cast:** once the wand is armed, the light turns green, with a distinct chime and "Cast *Alohomora*!". The app then waits up to 20 s for the cast and collects **every** capture until the wand has rested for 1.5 s after the last one (at most 30 s). People often move into position first, and the wand may catch that too. The PC ticks when the wand starts recording and tocks when a capture arrives, so an early trigger is heard at once.
 4. **Judge** (§4.3): the capture that best fits is drawn next to the reference, and the app asks one question. Every drawing is labelled, so the heading (the spell asked for) never reads as the name of another spell's drawing.
 5. If nothing was caught, or the wand turned everything down (too short, too small, or cut off at 3 s), the app says so in plain words ("That was a bit quick for the wand. Try a bigger, smoother cast.") and the rep is tried again. The miss is logged.
 
@@ -73,9 +75,9 @@ The app compares each usable capture with every spell ([spells.js](../collector/
 
 | Case | When | Question | Answers |
 | --- | --- | --- | --- |
-| **A** | A capture looks most like *X* | "Was that a good *X*?" (with a similarity hint) | Yes, a good *X* · No, I messed it up · It caught me moving into position too · Not sure |
-| **B** | None looks like *X*, but one looks like spell *Y* | "You were asked for *X*, but that looked like *Y*. What happened?", with *X*, the capture and *Y* drawn side by side, each labelled | I moved into position first · I cast *Y* by mistake · I cast *X*, the wand got it wrong |
-| **C** | None looks like any spell | The capture is replayed at real speed: "Is that what you did?" | Yes, my spell came out like that · No, the wand missed part of my spell · That was me moving into position · Not sure |
+| **A** | A capture looks most like *X* | "Was that a good *X*?" (with a similarity hint) | Yes, a good *X* · No, I cast it wrong · It caught me moving into position too · Not sure |
+| **B** | None looks like *X*, but one looks like spell *Y* | "You were asked for *X*, but that looked like *Y*. What happened?", with *X*, the capture and *Y* drawn side by side, each labelled | I moved into position first · I cast *X* wrong · I cast *Y* by mistake · I cast *X*, the wand got it wrong |
+| **C** | None looks like any spell | The capture is replayed at real speed: "That didn't look like *X*. What happened?" | I cast it wrong · I cast it right, the wand missed part of it · I was only moving the wand · Not sure |
 
 In case B no answer is highlighted, because no answer is the usual one. Back-to-back pairs (§5) show each spell next to what the wand saw of it (all four in a row on a wide screen, the spells above their casts on a narrow one), and ask "Were those the two spells you meant?": both good, I messed one up, the wand got one wrong, or not sure.
 
@@ -84,7 +86,7 @@ Each answer has one use:
 | Answer (`value`) | Data use |
 | --- | --- |
 | `good` | Training example of the spell |
-| `my_error` (messed it up, came out like that) | Kept apart: a failed attempt at the spell, for testing how forgiving the model is |
+| `my_error` (cast it wrong, e.g. drawn the wrong way round) | Kept apart: a failed attempt at the spell, for testing how forgiving the model is |
 | `positioning` | "Not a spell" example (the capture was the move into position) |
 | `with_positioning` (caught the move into position too) | Detector tuning only: the capture holds the spell with the move into position joined to it |
 | `wrong_spell` | Training example of *Y* (`cast_spell`); the rep doesn't count |
@@ -96,7 +98,7 @@ The other captures of the same cast (`others`) are positioning moves by default,
 
 **Review.** An answer is flagged `review` when it is "Not sure", or when the drawing contradicts it:
 - case B answered "the wand got it wrong";
-- case A answered "I messed it up" for a capture within 0.2 of the spell;
+- case A answered "I cast it wrong" for a capture within 0.2 of the spell;
 - a "good" pair whose drawings don't look like the spells;
 - another capture of the cast looks like a spell.
 
@@ -203,6 +205,8 @@ Events carry the server time; `stream_index.jsonl` maps it to the wand's time. M
 | `wand_state` | detector state changes (armed, active, ...), from the stream |
 | `capture` | capture file, status, wand time |
 | `pc_detection` | a cast with no capture, or a pair with fewer than two |
+| `light_hold` | the wand's light held yellow (`on`) or let go (§4.2) |
+| `early_cast` | captures that arrived before the cast was asked for: `task`, `attempt`, `captures`, `spell_like` (one looks like the spell asked for) |
 | `judgement` | `value` (§4.3), `task`, `attempt`, `case` (A, B, C), `similarity` (distance to the spell asked for), `nearest` (spell and distance), `cast_spell` (for `wrong_spell`), `capture`, `others` (the cast's other captures, each with its nearest spell), `rejected` (captures the wand turned down), `review`. Pairs have `spells` and `captures` instead. `wand_rejected` has the wand's `status` |
 | `judgement_undo` | `task`, `attempt`: cancels the judgement before it |
 | `answer` | the wrap-up questions |
@@ -255,8 +259,8 @@ The pilot checks the six spells, the app and the detector's positioning-move rul
 **Before:**
 1. Deploy the collector: `.\tools\deploy_collector.ps1 -Restart` ([page](../tools/deploy_collector.md)).
 2. Build the capture firmware (`WAND_CAPTURE_MODE 1`, the default in the repository) and put it on the wand, over USB or with [upload_firmware.ps1](../tools/upload_firmware.md).
-3. On the admin page, check that the wand connects with firmware **2.4.8** or later, a calibrated IMU, a charged battery and no low-memory warning. Calibrate it if needed ([Setup](setup_and_configuration.md)).
-4. Run a short session yourself, and check that the light turns green only with the wand pointing forward, and that a caught cast shows the green flash.
+3. On the admin page, check that the wand connects with firmware **2.4.9** or later (older firmware ignores the light hold, §4.2), a calibrated IMU, a charged battery and no low-memory warning. Calibrate it if needed ([Setup](setup_and_configuration.md)).
+4. Run a short session yourself, and check that the light stays yellow while a spell is shown, turns green with "Cast!" (only with the wand pointing forward), and that a caught cast shows the green flash.
 
 **During:** the organizer does the whole curriculum (2–3 sessions, so every spell is learned and cast from memory); the others do at least one session each, ideally one left-handed. Watch for:
 * people waiting at yellow after a spell because the wand ended up pointing outside the cone (say so if the app's wording doesn't);
